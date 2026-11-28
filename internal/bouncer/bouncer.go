@@ -3,9 +3,12 @@
 package bouncer
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/cloudflare"
@@ -13,6 +16,8 @@ import (
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/crowdsec"
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/netutil"
 )
+
+const bulkLookupThreshold = 10
 
 // CrowdSecStreamer abstracts decision streaming operations for testing and decoupling.
 type CrowdSecStreamer interface {
@@ -23,6 +28,7 @@ type CrowdSecStreamer interface {
 type CloudflareListManager interface {
 	AddItems(ctx context.Context, accountID, listID string, items []cloudflare.ItemPayload) error
 	FindItemByIP(ctx context.Context, accountID, listID, ip string) (cloudflare.ListItem, bool, error)
+	ListItems(ctx context.Context, accountID, listID string) ([]cloudflare.ListItem, error)
 	DeleteItems(ctx context.Context, accountID, listID string, itemIDs []string) error
 }
 
@@ -34,27 +40,26 @@ type additionItem struct {
 
 type deletionItem struct {
 	IP       string
+	ID       string
 	Scenario string
 	Origin   string
 }
 
-type targetBatch struct {
-	Additions []additionItem
-	Deletions []deletionItem
-}
-
 type targetRunner struct {
-	cfClient CloudflareListManager
-	logger   *slog.Logger
-	cfg      config.TargetConfig
+	cfClient       CloudflareListManager
+	logger         *slog.Logger
+	cfCache        map[string]string
+	cfg            config.TargetConfig
+	needsReconcile bool
 }
 
 // Bouncer encapsulates the state and dependencies required for synchronization.
 type Bouncer struct {
-	csClient CrowdSecStreamer
-	logger   *slog.Logger
-	targets  []targetRunner
-	cfg      config.MainConfig
+	csClient        CrowdSecStreamer
+	logger          *slog.Logger
+	activeDecisions map[string]crowdsec.Decision
+	targets         []targetRunner
+	cfg             config.MainConfig
 }
 
 // New constructs an initialized Bouncer with all configured target runners.
@@ -66,14 +71,16 @@ func New(cfg *config.MainConfig, csClient CrowdSecStreamer, cfClientFactory func
 			cfg:      targetCfg,
 			cfClient: cfClientFactory(targetCfg.CFApiToken),
 			logger:   logger.With("target", targetCfg.Name),
+			cfCache:  make(map[string]string),
 		})
 	}
 
 	return &Bouncer{
-		cfg:      *cfg,
-		csClient: csClient,
-		targets:  runners,
-		logger:   logger,
+		cfg:             *cfg,
+		csClient:        csClient,
+		activeDecisions: make(map[string]crowdsec.Decision),
+		targets:         runners,
+		logger:          logger,
 	}
 }
 
@@ -91,8 +98,9 @@ func (b *Bouncer) Run(ctx context.Context) error {
 	for {
 		if err := b.SyncTick(ctx, startup); err != nil {
 			b.logger.Error("synchronization tick failed", "error", err)
+		} else {
+			startup = false
 		}
-		startup = false
 
 		select {
 		case <-ctx.Done():
@@ -110,106 +118,239 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 		return fmt.Errorf("fetch decisions stream: %w", err)
 	}
 
-	if len(streamResp.New) == 0 && len(streamResp.Deleted) == 0 {
+	if startup {
+		clear(b.activeDecisions)
+		for i := range b.targets {
+			b.targets[i].needsReconcile = true
+		}
+	}
+
+	if len(streamResp.New) == 0 && len(streamResp.Deleted) == 0 && !b.anyTargetNeedsReconcile() {
 		return nil
 	}
 
-	batches := b.prepareBatches(streamResp)
+	b.applyStreamDelta(streamResp)
 
 	for i := range b.targets {
 		runner := &b.targets[i]
-		batch := batches[i]
-
-		if batchErr := b.applyBatch(ctx, runner, batch); batchErr != nil {
-			runner.logger.Error("failed applying batch updates", "error", batchErr)
+		if syncErr := b.syncTarget(ctx, runner, streamResp.Deleted); syncErr != nil {
+			runner.logger.Error("failed applying batch updates", "error", syncErr)
+			runner.needsReconcile = true
 		}
 	}
 
 	return nil
 }
 
-func (b *Bouncer) prepareBatches(streamResp crowdsec.StreamResponse) []*targetBatch {
-	batches := make([]*targetBatch, len(b.targets))
+func (b *Bouncer) anyTargetNeedsReconcile() bool {
 	for i := range b.targets {
-		batches[i] = &targetBatch{
-			Additions: make([]additionItem, 0),
-			Deletions: make([]deletionItem, 0),
+		if b.targets[i].needsReconcile {
+			return true
 		}
 	}
+	return false
+}
 
-	for i := range streamResp.New {
-		b.dispatchNewDecision(&streamResp.New[i], batches)
-	}
-
+func (b *Bouncer) applyStreamDelta(streamResp crowdsec.StreamResponse) {
 	for i := range streamResp.Deleted {
-		b.dispatchDeletedDecision(&streamResp.Deleted[i], batches)
+		delete(b.activeDecisions, decisionKey(&streamResp.Deleted[i]))
 	}
-
-	return batches
-}
-
-func (b *Bouncer) dispatchNewDecision(decision *crowdsec.Decision, batches []*targetBatch) {
-	normIP, ok := netutil.NormalizeIP(decision.Scope, decision.Value)
-	if !ok {
-		b.logger.Debug("skipping decision with unparseable or out-of-range IP",
-			"scope", decision.Scope,
-			"value", decision.Value,
-		)
-		return
-	}
-
-	for i := range b.targets {
-		runner := &b.targets[i]
-		if !b.isDecisionAllowed(&runner.cfg, decision.Origin, decision.Type) {
-			continue
-		}
-
-		comment := fmt.Sprintf("%s:%s", runner.cfg.CFCommentPrefix, decision.Scenario)
-		batches[i].Additions = append(batches[i].Additions, additionItem{
-			Payload: cloudflare.ItemPayload{
-				IP:      normIP,
-				Comment: comment,
-			},
-			Scenario: decision.Scenario,
-			Origin:   decision.Origin,
-		})
+	for i := range streamResp.New {
+		d := streamResp.New[i]
+		b.activeDecisions[decisionKey(&d)] = d
 	}
 }
 
-func (b *Bouncer) dispatchDeletedDecision(decision *crowdsec.Decision, batches []*targetBatch) {
-	normIP, ok := netutil.NormalizeIP(decision.Scope, decision.Value)
-	if !ok {
-		return
+func decisionKey(d *crowdsec.Decision) string {
+	if d.ID > 0 {
+		return "id:" + strconv.FormatInt(d.ID, 10)
 	}
-
-	for i := range b.targets {
-		runner := &b.targets[i]
-		if !b.isDecisionAllowed(&runner.cfg, decision.Origin, decision.Type) {
-			continue
-		}
-
-		batches[i].Deletions = append(batches[i].Deletions, deletionItem{
-			IP:       normIP,
-			Scenario: decision.Scenario,
-			Origin:   decision.Origin,
-		})
-	}
+	return "k:" + d.Origin + "|" + d.Type + "|" + d.Scope + "|" + d.Value + "|" + d.Scenario
 }
 
-func (b *Bouncer) applyBatch(ctx context.Context, runner *targetRunner, batch *targetBatch) error {
-	if len(batch.Additions) > 0 {
-		if err := b.applyAdditions(ctx, runner, batch.Additions); err != nil {
+func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicitDeleted []crowdsec.Decision) error {
+	desired := b.buildDesiredMap(runner)
+
+	if runner.needsReconcile {
+		if err := b.refreshCacheFromCloudflare(ctx, runner); err != nil {
 			return err
 		}
 	}
 
-	if len(batch.Deletions) > 0 {
-		if err := b.applyDeletions(ctx, runner, batch.Deletions); err != nil {
+	deletions := b.collectDeletions(runner, desired, explicitDeleted)
+	if len(deletions) > 0 {
+		if err := b.applyDeletions(ctx, runner, deletions); err != nil {
 			return err
 		}
 	}
 
+	additions := b.collectAdditions(runner, desired)
+	if len(additions) > 0 {
+		if err := b.applyAdditions(ctx, runner, additions); err != nil {
+			return err
+		}
+	}
+
+	runner.needsReconcile = false
 	return nil
+}
+
+func (b *Bouncer) refreshCacheFromCloudflare(ctx context.Context, runner *targetRunner) error {
+	items, err := runner.cfClient.ListItems(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID)
+	if err != nil {
+		return fmt.Errorf("list items from target %s: %w", runner.cfg.Name, err)
+	}
+
+	clear(runner.cfCache)
+	for _, item := range items {
+		runner.cfCache[normalizeCachedIP(item.IP)] = item.ID
+	}
+	return nil
+}
+
+func normalizeCachedIP(raw string) string {
+	if p, ok := netutil.NormalizePrefix("Range", raw); ok {
+		return netutil.FormatPrefix(p)
+	}
+	if p, ok := netutil.NormalizePrefix("Ip", raw); ok {
+		return netutil.FormatPrefix(p)
+	}
+	return raw
+}
+
+func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem {
+	entries := make([]netutil.PrefixEntry, 0, len(b.activeDecisions))
+	for _, d := range b.activeDecisions {
+		prio, ok := decisionPriority(&runner.cfg, d.Origin, d.Type)
+		if !ok {
+			continue
+		}
+
+		prefix, valid := netutil.NormalizePrefix(d.Scope, d.Value)
+		if !valid {
+			b.logger.Debug("skipping decision with unparseable or out-of-range IP",
+				"scope", d.Scope,
+				"value", d.Value,
+			)
+			continue
+		}
+
+		entries = append(entries, netutil.PrefixEntry{
+			Prefix:   prefix,
+			Priority: prio,
+			Comment:  fmt.Sprintf("%s:%s", runner.cfg.CFCommentPrefix, d.Scenario),
+			Origin:   d.Origin,
+			Scenario: d.Scenario,
+		})
+	}
+
+	merged := netutil.MergePrefixes(entries)
+	if runner.cfg.MaxListItems > 0 && len(merged) > runner.cfg.MaxListItems {
+		slices.SortFunc(merged, compareByPriority)
+		merged = merged[:runner.cfg.MaxListItems]
+	}
+
+	desired := make(map[string]additionItem, len(merged))
+	for _, e := range merged {
+		ipStr := netutil.FormatPrefix(e.Prefix)
+		desired[ipStr] = additionItem{
+			Payload: cloudflare.ItemPayload{
+				IP:      ipStr,
+				Comment: e.Comment,
+			},
+			Scenario: e.Scenario,
+			Origin:   e.Origin,
+		}
+	}
+	return desired
+}
+
+func compareByPriority(a, b netutil.PrefixEntry) int {
+	if a.Priority != b.Priority {
+		return a.Priority - b.Priority
+	}
+	if a.Prefix.Bits() != b.Prefix.Bits() {
+		return a.Prefix.Bits() - b.Prefix.Bits()
+	}
+	return a.Prefix.Addr().Compare(b.Prefix.Addr())
+}
+
+func decisionPriority(cfg *config.TargetConfig, origin, dType string) (int, bool) {
+	if _, ok := cfg.AllowedDecisionTypesSet[dType]; !ok {
+		return 0, false
+	}
+	if len(cfg.OriginPriority) > 0 {
+		if prio, ok := cfg.OriginPriority[origin]; ok {
+			return prio, true
+		}
+		if cfg.HasWildcardOrigin {
+			return cfg.WildcardPriority, true
+		}
+		return 0, false
+	}
+	if _, ok := cfg.AllowedOriginsSet[origin]; ok {
+		return 0, true
+	}
+	if cfg.HasWildcardOrigin {
+		return cfg.WildcardPriority, true
+	}
+	return 0, false
+}
+
+func (b *Bouncer) collectDeletions(runner *targetRunner, desired map[string]additionItem, explicitDeleted []crowdsec.Decision) []deletionItem {
+	seen := make(map[string]struct{})
+	deletions := make([]deletionItem, 0)
+
+	for ip, id := range runner.cfCache {
+		if _, keep := desired[ip]; keep {
+			continue
+		}
+		seen[ip] = struct{}{}
+		deletions = append(deletions, deletionItem{
+			IP: ip,
+			ID: id,
+		})
+	}
+
+	for i := range explicitDeleted {
+		d := &explicitDeleted[i]
+		if _, ok := decisionPriority(&runner.cfg, d.Origin, d.Type); !ok {
+			continue
+		}
+		normIP, ok := netutil.NormalizeIP(d.Scope, d.Value)
+		if !ok {
+			continue
+		}
+		if _, keep := desired[normIP]; keep {
+			continue
+		}
+		if _, already := seen[normIP]; already {
+			continue
+		}
+		seen[normIP] = struct{}{}
+		deletions = append(deletions, deletionItem{
+			IP:       normIP,
+			ID:       runner.cfCache[normIP],
+			Scenario: d.Scenario,
+			Origin:   d.Origin,
+		})
+	}
+
+	return deletions
+}
+
+func (b *Bouncer) collectAdditions(runner *targetRunner, desired map[string]additionItem) []additionItem {
+	additions := make([]additionItem, 0)
+	for ip, item := range desired {
+		if _, exists := runner.cfCache[ip]; exists {
+			continue
+		}
+		additions = append(additions, item)
+	}
+	slices.SortFunc(additions, func(a, b additionItem) int {
+		return cmp.Compare(a.Payload.IP, b.Payload.IP)
+	})
+	return additions
 }
 
 func (b *Bouncer) applyAdditions(ctx context.Context, runner *targetRunner, additions []additionItem) error {
@@ -223,6 +364,9 @@ func (b *Bouncer) applyAdditions(ctx context.Context, runner *targetRunner, addi
 	}
 
 	for _, item := range additions {
+		if _, exists := runner.cfCache[item.Payload.IP]; !exists {
+			runner.cfCache[item.Payload.IP] = ""
+		}
 		runner.logger.Info("added IP to cloudflare list",
 			"ip", item.Payload.IP,
 			"origin", item.Origin,
@@ -233,32 +377,25 @@ func (b *Bouncer) applyAdditions(ctx context.Context, runner *targetRunner, addi
 }
 
 func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, deletions []deletionItem) error {
-	itemIDs := make([]string, 0, len(deletions))
-	deletedItems := make([]deletionItem, 0, len(deletions))
-
-	for _, del := range deletions {
-		item, found, err := runner.cfClient.FindItemByIP(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID, del.IP)
-		if err != nil {
-			runner.logger.Warn("failed searching item by IP for deletion", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario, "error", err)
-			continue
-		}
-		if !found {
-			runner.logger.Debug("item not found in cloudflare list, already removed", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario)
-			continue
-		}
-		itemIDs = append(itemIDs, item.ID)
-		deletedItems = append(deletedItems, del)
+	resolved, err := b.resolveDeletionIDs(ctx, runner, deletions)
+	if err != nil {
+		return err
+	}
+	if len(resolved) == 0 {
+		return nil
 	}
 
-	if len(itemIDs) == 0 {
-		return nil
+	itemIDs := make([]string, len(resolved))
+	for i, del := range resolved {
+		itemIDs[i] = del.ID
 	}
 
 	if err := runner.cfClient.DeleteItems(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID, itemIDs); err != nil {
 		return fmt.Errorf("delete items from target %s: %w", runner.cfg.Name, err)
 	}
 
-	for _, del := range deletedItems {
+	for _, del := range resolved {
+		delete(runner.cfCache, del.IP)
 		runner.logger.Info("removed IP from cloudflare list",
 			"ip", del.IP,
 			"origin", del.Origin,
@@ -268,12 +405,41 @@ func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, dele
 	return nil
 }
 
-func (b *Bouncer) isDecisionAllowed(cfg *config.TargetConfig, origin, dType string) bool {
-	if _, ok := cfg.AllowedOriginsSet[origin]; !ok {
-		return false
+func (b *Bouncer) resolveDeletionIDs(ctx context.Context, runner *targetRunner, deletions []deletionItem) ([]deletionItem, error) {
+	unknownCount := 0
+	for _, del := range deletions {
+		if del.ID == "" {
+			unknownCount++
+		}
 	}
-	if _, ok := cfg.AllowedDecisionTypesSet[dType]; !ok {
-		return false
+
+	if unknownCount > bulkLookupThreshold {
+		if err := b.refreshCacheFromCloudflare(ctx, runner); err != nil {
+			return nil, err
+		}
 	}
-	return true
+
+	resolved := make([]deletionItem, 0, len(deletions))
+	for _, del := range deletions {
+		if del.ID == "" {
+			if cachedID := runner.cfCache[del.IP]; cachedID != "" {
+				del.ID = cachedID
+			}
+		}
+		if del.ID == "" {
+			item, found, err := runner.cfClient.FindItemByIP(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID, del.IP)
+			if err != nil {
+				runner.logger.Warn("failed searching item by IP for deletion", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario, "error", err)
+				continue
+			}
+			if !found {
+				delete(runner.cfCache, del.IP)
+				runner.logger.Debug("item not found in cloudflare list, already removed", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario)
+				continue
+			}
+			del.ID = item.ID
+		}
+		resolved = append(resolved, del)
+	}
+	return resolved, nil
 }

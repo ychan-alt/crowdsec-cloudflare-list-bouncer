@@ -1,6 +1,7 @@
 package netutil_test
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/netutil"
@@ -138,4 +139,74 @@ func TestNormalizeUnsupportedScopes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMergePrefixes(t *testing.T) {
+	t.Parallel()
+
+	p := func(s string) netip.Prefix {
+		t.Helper()
+		pfx, ok := netutil.NormalizePrefix("Range", s)
+		if !ok {
+			if pfx2, ok2 := netutil.NormalizePrefix("Ip", s); ok2 {
+				return pfx2
+			}
+			t.Fatalf("invalid test prefix %q", s)
+		}
+		return pfx
+	}
+
+	t.Run("subsumes covered IP and propagates higher priority", func(t *testing.T) {
+		t.Parallel()
+		merged := netutil.MergePrefixes([]netutil.PrefixEntry{
+			{Prefix: p("192.0.2.0/24"), Priority: 2, Origin: "blocklist"},
+			{Prefix: p("192.0.2.55"), Priority: 0, Origin: "crowdsec"},
+		})
+		if len(merged) != 1 {
+			t.Fatalf("expected 1 merged entry, got %d: %+v", len(merged), merged)
+		}
+		if netutil.FormatPrefix(merged[0].Prefix) != "192.0.2.0/24" {
+			t.Errorf("got prefix %s, want 192.0.2.0/24", merged[0].Prefix)
+		}
+		if merged[0].Priority != 0 {
+			t.Errorf("expected priority 0 propagated from covered local IP, got %d", merged[0].Priority)
+		}
+	})
+
+	t.Run("aggregates 4 consecutive IPv4 /32s into /30", func(t *testing.T) {
+		t.Parallel()
+		merged := netutil.MergePrefixes([]netutil.PrefixEntry{
+			{Prefix: p("198.51.100.0"), Priority: 1},
+			{Prefix: p("198.51.100.1"), Priority: 1},
+			{Prefix: p("198.51.100.2"), Priority: 0},
+			{Prefix: p("198.51.100.3"), Priority: 1},
+		})
+		if len(merged) != 1 {
+			t.Fatalf("expected 1 merged /30 entry, got %d: %+v", len(merged), merged)
+		}
+		if netutil.FormatPrefix(merged[0].Prefix) != "198.51.100.0/30" {
+			t.Errorf("got prefix %s, want 198.51.100.0/30", merged[0].Prefix)
+		}
+		if merged[0].Priority != 0 {
+			t.Errorf("expected priority 0, got %d", merged[0].Priority)
+		}
+	})
+
+	t.Run("does not merge non-sibling IPs or exceed /16 IPv4 /48 IPv6 bounds", func(t *testing.T) {
+		t.Parallel()
+		merged := netutil.MergePrefixes([]netutil.PrefixEntry{
+			{Prefix: p("198.51.100.1"), Priority: 0},
+			{Prefix: p("198.51.100.2"), Priority: 0},
+			{Prefix: p("192.0.0.0/16"), Priority: 1},
+			{Prefix: p("192.1.0.0/16"), Priority: 1},
+			{Prefix: p("2001:db8:0:0::/64"), Priority: 0},
+			{Prefix: p("2001:db8:0:1::/64"), Priority: 0},
+		})
+		if len(merged) != 5 {
+			t.Fatalf("expected 5 entries (two /32s, two /16s, one /63), got %d: %+v", len(merged), merged)
+		}
+		if netutil.FormatPrefix(merged[4].Prefix) != "2001:db8::/63" {
+			t.Errorf("expected IPv6 /64s to merge into 2001:db8::/63, got %s", merged[4].Prefix)
+		}
+	})
 }

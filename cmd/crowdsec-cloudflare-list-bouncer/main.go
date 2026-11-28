@@ -176,11 +176,15 @@ func runDaemon(ctx context.Context, cfg *config.MainConfig, logger *slog.Logger)
 func collectTargetOrigins(targets []config.TargetConfig) []string {
 	originSet := make(map[string]struct{})
 	for i := range targets {
+		if targets[i].HasWildcardOrigin {
+			return nil
+		}
 		for _, o := range targets[i].AllowedOrigins {
 			trimmed := strings.TrimSpace(o)
-			if trimmed != "" {
-				originSet[trimmed] = struct{}{}
+			if trimmed == "*" || trimmed == "" || strings.EqualFold(trimmed, "null") {
+				return nil
 			}
+			originSet[trimmed] = struct{}{}
 		}
 	}
 	if len(originSet) == 0 {

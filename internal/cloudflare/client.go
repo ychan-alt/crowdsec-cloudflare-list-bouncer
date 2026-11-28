@@ -62,12 +62,24 @@ type APIError struct {
 	Code    int    `json:"code"`
 }
 
+// ListCursors holds pagination cursor tokens returned by Cloudflare Rules Lists endpoints.
+type ListCursors struct {
+	Before string `json:"before"`
+	After  string `json:"after"`
+}
+
+// ListResultInfo holds pagination metadata returned in Cloudflare API responses.
+type ListResultInfo struct {
+	Cursors ListCursors `json:"cursors"`
+}
+
 // APIResponse encapsulates the standard Cloudflare v4 envelope structure.
 type APIResponse[T any] struct {
-	Result   T          `json:"result"`
-	Errors   []APIError `json:"errors"`
-	Messages []string   `json:"messages"`
-	Success  bool       `json:"success"`
+	Result     T               `json:"result"`
+	ResultInfo *ListResultInfo `json:"result_info,omitempty"`
+	Errors     []APIError      `json:"errors"`
+	Messages   []string        `json:"messages"`
+	Success    bool            `json:"success"`
 }
 
 // ResponseError describes an HTTP error returned by the Cloudflare API.
@@ -181,6 +193,40 @@ func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string)
 	}
 
 	return ListItem{}, false, nil
+}
+
+// ListItems retrieves all items currently stored in the specified Cloudflare list using cursor pagination.
+func (c *Client) ListItems(ctx context.Context, accountID, listID string) ([]ListItem, error) {
+	allItems := make([]ListItem, 0)
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+
+	for {
+		path := fmt.Sprintf("accounts/%s/rules/lists/%s/items", accountID, listID)
+		if cursor != "" {
+			path += "?cursor=" + url.QueryEscape(cursor)
+		}
+
+		var respEnvelope APIResponse[[]ListItem]
+		if err := c.doWithRetry(ctx, http.MethodGet, path, nil, &respEnvelope); err != nil {
+			return nil, fmt.Errorf("list items: %w", err)
+		}
+
+		allItems = append(allItems, respEnvelope.Result...)
+
+		if respEnvelope.ResultInfo == nil || respEnvelope.ResultInfo.Cursors.After == "" || len(respEnvelope.Result) == 0 {
+			break
+		}
+
+		next := respEnvelope.ResultInfo.Cursors.After
+		if _, seen := seenCursors[next]; seen {
+			break
+		}
+		seenCursors[next] = struct{}{}
+		cursor = next
+	}
+
+	return allItems, nil
 }
 
 // DeleteItems removes items from the target list in chunks matching the item UUIDs.

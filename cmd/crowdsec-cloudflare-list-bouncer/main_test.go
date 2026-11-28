@@ -47,6 +47,10 @@ func (m *mockCloudflareClient) FindItemByIP(_ context.Context, _, _, _ string) (
 	return cloudflare.ListItem{}, false, nil
 }
 
+func (m *mockCloudflareClient) ListItems(_ context.Context, _, _ string) ([]cloudflare.ListItem, error) {
+	return nil, nil
+}
+
 func (m *mockCloudflareClient) DeleteItems(_ context.Context, _, _ string, _ []string) error {
 	return nil
 }

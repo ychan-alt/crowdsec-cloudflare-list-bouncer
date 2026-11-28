@@ -48,8 +48,12 @@ type TargetConfig struct {
 	CFCommentPrefix         string
 	AllowedOriginsSet       map[string]struct{}
 	AllowedDecisionTypesSet map[string]struct{}
+	OriginPriority          map[string]int
 	AllowedOrigins          []string
 	AllowedDecisionTypes    []string
+	MaxListItems            int
+	WildcardPriority        int
+	HasWildcardOrigin       bool
 }
 
 // MainConfig aggregates the primary daemon settings and all active Cloudflare sync targets.
@@ -213,6 +217,7 @@ func loadTargetFile(path string) (target TargetConfig, err error) {
 		AllowedDecisionTypes:    []string{"ban"},
 		AllowedOriginsSet:       make(map[string]struct{}),
 		AllowedDecisionTypesSet: make(map[string]struct{}),
+		OriginPriority:          make(map[string]int),
 		Name:                    baseName,
 		CFCommentPrefix:         defaultCFCommentPrefix,
 	}
@@ -239,8 +244,23 @@ func loadTargetFile(path string) (target TargetConfig, err error) {
 		return TargetConfig{}, fmt.Errorf("%w: cf_list_id in %s", ErrMissingRequiredField, path)
 	}
 
-	for _, origin := range target.AllowedOrigins {
-		target.AllowedOriginsSet[origin] = struct{}{}
+	for idx, origin := range target.AllowedOrigins {
+		trimmed := strings.TrimSpace(origin)
+		if trimmed == "*" {
+			if !target.HasWildcardOrigin {
+				target.HasWildcardOrigin = true
+				target.WildcardPriority = idx
+			}
+			continue
+		}
+		normalized := trimmed
+		if strings.EqualFold(trimmed, "null") {
+			normalized = ""
+		}
+		target.AllowedOriginsSet[normalized] = struct{}{}
+		if _, exists := target.OriginPriority[normalized]; !exists {
+			target.OriginPriority[normalized] = idx
+		}
 	}
 	for _, dType := range target.AllowedDecisionTypes {
 		target.AllowedDecisionTypesSet[dType] = struct{}{}
@@ -268,6 +288,12 @@ func applyTargetScalar(target *TargetConfig, key, val string) error {
 		target.CFListID = expanded
 	case "cf_comment_prefix":
 		target.CFCommentPrefix = expanded
+	case "max_list_items":
+		limit, parseErr := strconv.Atoi(strings.TrimSpace(expanded))
+		if parseErr != nil || limit < 0 {
+			return fmt.Errorf("%w: invalid max_list_items %q", ErrInvalidValue, expanded)
+		}
+		target.MaxListItems = limit
 	}
 	return nil
 }

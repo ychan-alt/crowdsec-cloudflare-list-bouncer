@@ -26,8 +26,10 @@ func (m *mockCSStreamer) StreamDecisions(_ context.Context, _ bool) (crowdsec.St
 type mockCFManager struct {
 	addErr       error
 	findErr      error
+	listErr      error
 	deleteErr    error
 	foundUUID    string
+	listItems    []cloudflare.ListItem
 	addedItems   []cloudflare.ItemPayload
 	deletedItems []string
 	notFound     bool
@@ -55,6 +57,13 @@ func (m *mockCFManager) FindItemByIP(_ context.Context, _, _, ip string) (cloudf
 		}, true, nil
 	}
 	return cloudflare.ListItem{}, false, nil
+}
+
+func (m *mockCFManager) ListItems(_ context.Context, _, _ string) ([]cloudflare.ListItem, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	return m.listItems, nil
 }
 
 func (m *mockCFManager) DeleteItems(_ context.Context, _, _ string, itemIDs []string) error {
@@ -451,4 +460,168 @@ func TestRun_Scenarios(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSyncTick_ReconcileOverlappingPriorityCapAndMerge(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reconciles stale Cloudflare items on startup", func(t *testing.T) {
+		t.Parallel()
+
+		target := config.TargetConfig{
+			Name:                    "target-reconcile",
+			CFApiToken:              "tok-rec",
+			CFAccountID:             "acc-rec",
+			CFListID:                "list-rec",
+			CFCommentPrefix:         "cs",
+			AllowedOriginsSet:       map[string]struct{}{"crowdsec": {}},
+			AllowedDecisionTypesSet: map[string]struct{}{"ban": {}},
+		}
+		mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+		mockCS := &mockCSStreamer{
+			resp: crowdsec.StreamResponse{
+				New: []crowdsec.Decision{
+					{ID: 1, Origin: "crowdsec", Type: "ban", Scope: "Ip", Value: "192.0.2.10", Scenario: "ssh-bf"},
+				},
+			},
+		}
+		mockCF := &mockCFManager{
+			listItems: []cloudflare.ListItem{
+				{ID: "id-keep", IP: "192.0.2.10"},
+				{ID: "id-stale", IP: "192.0.2.99"},
+			},
+		}
+		b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		if err := b.SyncTick(context.Background(), true); err != nil {
+			t.Fatalf("SyncTick() error = %v", err)
+		}
+		if len(mockCF.deletedItems) != 1 || mockCF.deletedItems[0] != "id-stale" {
+			t.Errorf("expected stale item id-stale deleted, got %v", mockCF.deletedItems)
+		}
+		if len(mockCF.addedItems) != 0 {
+			t.Errorf("expected existing item not re-added, got %v", mockCF.addedItems)
+		}
+	})
+
+	t.Run("overlapping local and blocklist keeps IP until both expire", func(t *testing.T) {
+		t.Parallel()
+
+		target := config.TargetConfig{
+			Name:                    "target-overlap",
+			CFApiToken:              "tok-ov",
+			CFAccountID:             "acc-ov",
+			CFListID:                "list-ov",
+			CFCommentPrefix:         "cs",
+			OriginPriority:          map[string]int{"crowdsec": 0, "": 1},
+			AllowedDecisionTypesSet: map[string]struct{}{"ban": {}},
+		}
+		mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+		mockCS := &mockCSStreamer{
+			resp: crowdsec.StreamResponse{
+				New: []crowdsec.Decision{
+					{ID: 10, Origin: "crowdsec", Type: "ban", Scope: "Ip", Value: "198.51.100.5", Scenario: "http-probing"},
+					{ID: 20, Origin: "", Type: "ban", Scope: "Ip", Value: "198.51.100.5", Scenario: "external/blocklist"},
+				},
+			},
+		}
+		mockCF := &mockCFManager{foundUUID: "uuid-ov-5"}
+		b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		if err := b.SyncTick(context.Background(), true); err != nil {
+			t.Fatalf("tick 1 error = %v", err)
+		}
+		if len(mockCF.addedItems) != 1 {
+			t.Fatalf("expected 1 added item, got %d", len(mockCF.addedItems))
+		}
+
+		// Local decision expires, blocklist decision remains -> must NOT delete.
+		mockCS.resp = crowdsec.StreamResponse{
+			Deleted: []crowdsec.Decision{{ID: 10, Origin: "crowdsec", Type: "ban", Scope: "Ip", Value: "198.51.100.5"}},
+		}
+		if err := b.SyncTick(context.Background(), false); err != nil {
+			t.Fatalf("tick 2 error = %v", err)
+		}
+		if len(mockCF.deletedItems) != 0 {
+			t.Fatalf("expected 0 deletions while blocklist decision still active, got %v", mockCF.deletedItems)
+		}
+
+		// Blocklist decision also expires -> must delete now.
+		mockCS.resp = crowdsec.StreamResponse{
+			Deleted: []crowdsec.Decision{{ID: 20, Origin: "", Type: "ban", Scope: "Ip", Value: "198.51.100.5"}},
+		}
+		if err := b.SyncTick(context.Background(), false); err != nil {
+			t.Fatalf("tick 3 error = %v", err)
+		}
+		if len(mockCF.deletedItems) != 1 || mockCF.deletedItems[0] != "uuid-ov-5" {
+			t.Fatalf("expected uuid-ov-5 deleted after both expired, got %v", mockCF.deletedItems)
+		}
+	})
+
+	t.Run("priority cap and subnet merging", func(t *testing.T) {
+		t.Parallel()
+
+		target := config.TargetConfig{
+			Name:                    "target-cap",
+			CFApiToken:              "tok-cap",
+			CFAccountID:             "acc-cap",
+			CFListID:                "list-cap",
+			CFCommentPrefix:         "cs",
+			OriginPriority:          map[string]int{"crowdsec": 0},
+			HasWildcardOrigin:       true,
+			WildcardPriority:        1,
+			MaxListItems:            3,
+			AllowedDecisionTypesSet: map[string]struct{}{"ban": {}},
+		}
+		mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+		mockCS := &mockCSStreamer{
+			resp: crowdsec.StreamResponse{
+				New: []crowdsec.Decision{
+					// Adjacent local IPs -> merge into 192.0.2.0/31 (1 slot, priority 0)
+					{ID: 1, Origin: "crowdsec", Type: "ban", Scope: "Ip", Value: "192.0.2.0", Scenario: "ssh-bf"},
+					{ID: 2, Origin: "crowdsec", Type: "ban", Scope: "Ip", Value: "192.0.2.1", Scenario: "ssh-bf"},
+					// Second local IP -> 192.0.2.10 (1 slot, priority 0)
+					{ID: 3, Origin: "crowdsec", Type: "ban", Scope: "Ip", Value: "192.0.2.10", Scenario: "http-probing"},
+					// Two blocklist IPs -> only 1 slot left in MaxListItems=3
+					{ID: 4, Origin: "", Type: "ban", Scope: "Ip", Value: "203.0.113.1", Scenario: "blocklist"},
+					{ID: 5, Origin: "CAPI", Type: "ban", Scope: "Ip", Value: "203.0.113.50", Scenario: "capi"},
+				},
+			},
+		}
+		mockCF := &mockCFManager{foundUUID: "uuid-cap"}
+		b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		if err := b.SyncTick(context.Background(), true); err != nil {
+			t.Fatalf("tick 1 error = %v", err)
+		}
+		if len(mockCF.addedItems) != 3 {
+			t.Fatalf("expected 3 capped items, got %d: %+v", len(mockCF.addedItems), mockCF.addedItems)
+		}
+
+		gotIPs := make(map[string]bool)
+		for _, item := range mockCF.addedItems {
+			gotIPs[item.IP] = true
+		}
+		if !gotIPs["192.0.2.0/31"] || !gotIPs["192.0.2.10"] || !gotIPs["203.0.113.1"] {
+			t.Errorf("unexpected capped/merged set: %+v", mockCF.addedItems)
+		}
+
+		// Local 192.0.2.10 expires -> slot freed -> 203.0.113.50 backfills automatically!
+		mockCF.addedItems = nil
+		mockCS.resp = crowdsec.StreamResponse{
+			Deleted: []crowdsec.Decision{{ID: 3, Origin: "crowdsec", Type: "ban", Scope: "Ip", Value: "192.0.2.10"}},
+		}
+		if err := b.SyncTick(context.Background(), false); err != nil {
+			t.Fatalf("tick 2 error = %v", err)
+		}
+		if len(mockCF.deletedItems) != 1 {
+			t.Errorf("expected 1 deletion, got %d", len(mockCF.deletedItems))
+		}
+		if len(mockCF.addedItems) != 1 || mockCF.addedItems[0].IP != "203.0.113.50" {
+			t.Errorf("expected 203.0.113.50 to backfill freed slot, got %+v", mockCF.addedItems)
+		}
+	})
 }

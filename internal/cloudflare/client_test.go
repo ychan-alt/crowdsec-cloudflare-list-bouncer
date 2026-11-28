@@ -820,3 +820,41 @@ func TestDoWithRetry_InvalidURL(t *testing.T) {
 		t.Fatal("expected error with invalid URL schema, got nil")
 	}
 }
+
+func TestListItems_Pagination(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			if r.URL.Query().Get("cursor") != "" {
+				t.Errorf("expected empty cursor on first page, got %q", r.URL.Query().Get("cursor"))
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"id1","ip":"192.0.2.1"}],"result_info":{"cursors":{"after":"cur2"}}}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		if r.URL.Query().Get("cursor") != "cur2" {
+			t.Errorf("expected cursor=cur2 on second page, got %q", r.URL.Query().Get("cursor"))
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"id2","ip":"192.0.2.2"}],"result_info":{"cursors":{"after":""}}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-list-token", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	items, err := client.ListItems(context.Background(), "acc1", "list1")
+	if err != nil {
+		t.Fatalf("ListItems() unexpected error: %v", err)
+	}
+	if len(items) != 2 || items[0].ID != "id1" || items[1].ID != "id2" {
+		t.Fatalf("unexpected items: %+v", items)
+	}
+}

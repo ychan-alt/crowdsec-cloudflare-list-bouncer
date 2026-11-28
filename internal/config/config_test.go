@@ -526,3 +526,47 @@ cf_list_id: dummy_list
 		})
 	}
 }
+
+func TestLoad_MaxListItemsAndOriginPriority(t *testing.T) {
+	tempDir := t.TempDir()
+	targetsDir := filepath.Join(tempDir, "targets")
+	if err := os.Mkdir(targetsDir, 0o700); err != nil {
+		t.Fatalf("mkdir targets: %v", err)
+	}
+
+	targetContent := `
+name: priority-target
+cf_api_token: dummy_token
+cf_account_id: dummy_acc
+cf_list_id: dummy_list
+max_list_items: 8000
+allowed_origins:
+  - crowdsec
+  - cscli
+  - null
+  - "*"
+`
+	if err := os.WriteFile(filepath.Join(targetsDir, "main.yaml"), []byte(targetContent), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	mainFile := filepath.Join(tempDir, "main.yaml")
+	if err := os.WriteFile(mainFile, []byte("api_key: k\ntargets_dir: "+targetsDir+"\n"), 0o600); err != nil {
+		t.Fatalf("write main: %v", err)
+	}
+
+	cfg, err := config.Load(mainFile)
+	if err != nil {
+		t.Fatalf("unexpected Load error: %v", err)
+	}
+	tgt := cfg.Targets[0]
+	if tgt.MaxListItems != 8000 {
+		t.Errorf("MaxListItems = %d, want 8000", tgt.MaxListItems)
+	}
+	if tgt.OriginPriority["crowdsec"] != 0 || tgt.OriginPriority["cscli"] != 1 || tgt.OriginPriority[""] != 2 {
+		t.Errorf("unexpected OriginPriority: %+v", tgt.OriginPriority)
+	}
+	if !tgt.HasWildcardOrigin || tgt.WildcardPriority != 3 {
+		t.Errorf("expected HasWildcardOrigin=true WildcardPriority=3, got %v %d", tgt.HasWildcardOrigin, tgt.WildcardPriority)
+	}
+}
