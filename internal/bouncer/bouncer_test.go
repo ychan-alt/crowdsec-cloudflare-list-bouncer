@@ -142,7 +142,10 @@ func TestSyncTick_MultiTargetFiltering(t *testing.T) {
 			}
 
 			mockCS := &mockCSStreamer{resp: streamResp}
-			mockCF1 := &mockCFManager{foundUUID: "uuid-target-1"}
+			mockCF1 := &mockCFManager{
+				foundUUID: "uuid-target-1",
+				listItems: []cloudflare.ListItem{{ID: "uuid-target-1", IP: "198.51.100.50"}},
+			}
 			mockCF2 := &mockCFManager{foundUUID: "uuid-target-2"}
 
 			factory := func(token string) bouncer.CloudflareListManager {
@@ -634,5 +637,43 @@ func TestSyncTick_PriorityCapAndMerge(t *testing.T) {
 	}
 	if len(mockCF.addedItems) != 1 || mockCF.addedItems[0].IP != "203.0.113.50" {
 		t.Errorf("expected 203.0.113.50 to backfill freed slot, got %+v", mockCF.addedItems)
+	}
+}
+
+func TestSyncTick_SkipsFindItemByIPAfterFreshListReconcile(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-no-find-storm",
+		CFApiToken:              "tok-nf",
+		CFAccountID:             "acc-nf",
+		CFListID:                "list-nf",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+	mockCS := &mockCSStreamer{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testLocalIP10, Scenario: testScenarioSSHBF},
+			},
+			Deleted: []crowdsec.Decision{
+				{ID: 99, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.77", Scenario: testScenarioSSHBF},
+			},
+		},
+	}
+	mockCF := &mockCFManager{
+		listItems: []cloudflare.ListItem{{ID: "id-existing", IP: testLocalIP10}},
+		findErr:   errors.New("FindItemByIP must not be called when fresh ListItems already reconciled"),
+	}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("SyncTick() error = %v", err)
+	}
+	if len(mockCF.deletedItems) != 0 {
+		t.Errorf("expected 0 deletions for IP absent from fresh ListItems, got %v", mockCF.deletedItems)
 	}
 }

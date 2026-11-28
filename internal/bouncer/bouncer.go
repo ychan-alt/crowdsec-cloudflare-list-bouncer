@@ -258,7 +258,12 @@ func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicit
 		}
 	}
 
-	deletions := b.collectDeletions(runner, desired, explicitDeleted)
+	var deletions []deletionItem
+	if reconciling {
+		deletions = b.collectDeletions(runner, desired, nil)
+	} else {
+		deletions = b.collectDeletions(runner, desired, explicitDeleted)
+	}
 	additions := b.collectAdditions(runner, desired)
 	if reconciling {
 		runner.logger.Info("reconciled cloudflare list",
@@ -270,7 +275,7 @@ func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicit
 	}
 
 	if len(deletions) > 0 {
-		if err := b.applyDeletions(ctx, runner, deletions); err != nil {
+		if err := b.applyDeletions(ctx, runner, deletions, reconciling); err != nil {
 			return err
 		}
 	}
@@ -482,8 +487,8 @@ func (b *Bouncer) applyAdditions(ctx context.Context, runner *targetRunner, addi
 	return nil
 }
 
-func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, deletions []deletionItem) error {
-	resolved, err := b.resolveDeletionIDs(ctx, runner, deletions)
+func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, deletions []deletionItem, cacheFresh bool) error {
+	resolved, err := b.resolveDeletionIDs(ctx, runner, deletions, cacheFresh)
 	if err != nil {
 		return err
 	}
@@ -511,7 +516,7 @@ func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, dele
 	return nil
 }
 
-func (b *Bouncer) resolveDeletionIDs(ctx context.Context, runner *targetRunner, deletions []deletionItem) ([]deletionItem, error) {
+func (b *Bouncer) resolveDeletionIDs(ctx context.Context, runner *targetRunner, deletions []deletionItem, cacheFresh bool) ([]deletionItem, error) {
 	unknownCount := 0
 	for _, del := range deletions {
 		if del.ID == "" {
@@ -519,10 +524,11 @@ func (b *Bouncer) resolveDeletionIDs(ctx context.Context, runner *targetRunner, 
 		}
 	}
 
-	if unknownCount > bulkLookupThreshold {
+	if !cacheFresh && unknownCount > bulkLookupThreshold {
 		if err := b.refreshCacheFromCloudflare(ctx, runner); err != nil {
 			return nil, err
 		}
+		cacheFresh = true
 	}
 
 	resolved := make([]deletionItem, 0, len(deletions))
@@ -533,6 +539,9 @@ func (b *Bouncer) resolveDeletionIDs(ctx context.Context, runner *targetRunner, 
 			}
 		}
 		if del.ID == "" {
+			if cacheFresh {
+				continue
+			}
 			item, found, err := runner.cfClient.FindItemByIP(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID, del.IP)
 			if err != nil {
 				runner.logger.Warn("failed searching item by IP for deletion", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario, "error", err)
