@@ -840,6 +840,9 @@ func TestListItems_Pagination(t *testing.T) {
 
 	var calls atomic.Int32
 	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if got := r.URL.Query().Get("per_page"); got != "500" {
+			t.Errorf("expected per_page=500, got %q", got)
+		}
 		n := calls.Add(1)
 		if n == 1 {
 			if r.URL.Query().Get("cursor") != "" {
@@ -942,4 +945,47 @@ func TestAddAndDeleteItems_BulkOperationPolling(t *testing.T) {
 			t.Fatalf("expected bulk operation failed error, got %v", err)
 		}
 	})
+}
+
+func TestListItems_ExpiredCursorResetsFromStart(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		n := calls.Add(1)
+		switch n {
+		case 1:
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"id1","ip":"192.0.2.1"}],"result_info":{"cursors":{"after":"stale_cur"}}}`)),
+				Header:     make(http.Header),
+			}, nil
+		case 2:
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Body:       io.NopCloser(strings.NewReader(`{"success":false,"errors":[{"code":10027,"message":"invalid or expired cursor"}]}`)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			if r.URL.Query().Get("cursor") != "" {
+				t.Errorf("expected cursor reset on retry pass, got %q", r.URL.Query().Get("cursor"))
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"id1","ip":"192.0.2.1"}],"result_info":{"cursors":{"after":""}}}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+	})
+
+	client := cloudflare.NewClient("cf-cur-reset", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	items, err := client.ListItems(context.Background(), "acc1", "list1")
+	if err != nil {
+		t.Fatalf("ListItems() unexpected error after cursor reset: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "id1" {
+		t.Fatalf("unexpected items: %+v", items)
+	}
 }

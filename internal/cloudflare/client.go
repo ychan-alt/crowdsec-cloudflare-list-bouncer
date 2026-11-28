@@ -20,7 +20,7 @@ import (
 const (
 	defaultBaseURL          = "https://api.cloudflare.com/client/v4/"
 	defaultBatchSize        = 1000
-	defaultListPageSize     = 1000
+	defaultListPageSize     = 500
 	defaultTimeout          = 30 * time.Second
 	defaultBulkOpPollPeriod = 500 * time.Millisecond
 	defaultBulkOpMaxWait    = 2 * time.Minute
@@ -220,6 +220,20 @@ func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string)
 
 // ListItems retrieves all items currently stored in the specified Cloudflare list using cursor pagination.
 func (c *Client) ListItems(ctx context.Context, accountID, listID string) ([]ListItem, error) {
+	const maxCursorResets = 2
+	for attempt := 0; attempt <= maxCursorResets; attempt++ {
+		items, cursorExpired, err := c.listItemsPass(ctx, accountID, listID)
+		if err == nil {
+			return items, nil
+		}
+		if !cursorExpired || attempt == maxCursorResets {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func (c *Client) listItemsPass(ctx context.Context, accountID, listID string) ([]ListItem, bool, error) {
 	allItems := make([]ListItem, 0)
 	seenCursors := make(map[string]struct{})
 	cursor := ""
@@ -232,7 +246,10 @@ func (c *Client) ListItems(ctx context.Context, accountID, listID string) ([]Lis
 
 		var respEnvelope APIResponse[[]ListItem]
 		if err := c.doWithRetry(ctx, http.MethodGet, path, nil, &respEnvelope); err != nil {
-			return nil, fmt.Errorf("list items: %w", err)
+			if isExpiredCursorError(err) {
+				return nil, true, fmt.Errorf("list items: %w", err)
+			}
+			return nil, false, fmt.Errorf("list items: %w", err)
 		}
 
 		allItems = append(allItems, respEnvelope.Result...)
@@ -249,7 +266,20 @@ func (c *Client) ListItems(ctx context.Context, accountID, listID string) ([]Lis
 		cursor = next
 	}
 
-	return allItems, nil
+	return allItems, false, nil
+}
+
+func isExpiredCursorError(err error) bool {
+	var respErr *ResponseError
+	if !errors.As(err, &respErr) || respErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	for _, apiErr := range respErr.Errors {
+		if apiErr.Code == 10027 {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteItems removes items from the target list in chunks matching the item UUIDs.
