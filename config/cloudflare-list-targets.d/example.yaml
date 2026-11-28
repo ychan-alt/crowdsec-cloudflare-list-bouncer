@@ -22,17 +22,24 @@ cf_api_token: ${CF_API_TOKEN}
 cf_account_id: ${CF_ACCOUNT_ID}
 cf_list_id: ${CF_BAN_LIST_ID}
 
-# Prefix prepended to the Cloudflare list item comment (formatted as "<prefix>:<scenario>", e.g. "crowdsec:ssh-bf"):
-cf_comment_prefix: crowdsec
+# Prefix prepended to the Cloudflare list item comment (formatted as "<prefix>:<scenario>", e.g. "cs:ssh-bf").
+# Tip: Using a neutral prefix like "cs" (instead of "crowdsec") helps avoid Cloudflare 429 [10040] integration heuristics.
+cf_comment_prefix: cs
 
-# Allowed decision origins to sync to this Cloudflare list:
+# Optional maximum number of entries to maintain in this Cloudflare list (0 = unlimited).
+# Useful when combining local bans with large blocklists while staying under Cloudflare's 10,000-item limit:
+# max_list_items: 8000
+
+# Allowed decision origins to sync to this Cloudflare list, in priority order (first = highest priority):
 # Supported values in CrowdSec:
 #   - "crowdsec": Automatic alerts detected by local scenarios (e.g., ssh-bf, http-crawl)
 #   - "cscli": Manual bans added by administrators using "cscli decisions add"
-#   - "CAPI": Community blocklists received from CrowdSec Central API (warning: high volume, can exceed Cloudflare list limits)
+#   - "null": Matches decisions with a null/empty origin (e.g., imported external blocklists)
+#   - "*": Catch-all wildcard for any other origin (fills remaining slots up to max_list_items; disables ?origins= LAPI filter)
 allowed_origins:
   - crowdsec
   - cscli
+  # - "*"
 
 # Allowed decision types to sync to this Cloudflare list:
 # Supported values in CrowdSec:

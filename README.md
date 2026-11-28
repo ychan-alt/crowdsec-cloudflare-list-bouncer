@@ -1,10 +1,10 @@
 # CrowdSec Cloudflare List Bouncer
 
-[![CI](https://github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/actions/workflows/ci.yml/badge.svg)](https://github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/webstudiobond/crowdsec-cloudflare-list-bouncer?label=Release&include_prereleases)](https://github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/releases)
-[![GitHub last commit](https://img.shields.io/github/last-commit/webstudiobond/crowdsec-cloudflare-list-bouncer)](https://github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/commits/main)
-[![GitHub issues](https://img.shields.io/github/issues/webstudiobond/crowdsec-cloudflare-list-bouncer)](https://github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/issues)
-[![GitHub repo size](https://img.shields.io/github/repo-size/webstudiobond/crowdsec-cloudflare-list-bouncer)](https://github.com/webstudiobond/crowdsec-cloudflare-list-bouncer)
+[![CI](https://github.com/ychan-alt/crowdsec-cloudflare-list-bouncer/actions/workflows/ci.yml/badge.svg)](https://github.com/ychan-alt/crowdsec-cloudflare-list-bouncer/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ychan-alt/crowdsec-cloudflare-list-bouncer?label=Release&include_prereleases)](https://github.com/ychan-alt/crowdsec-cloudflare-list-bouncer/releases)
+[![GitHub last commit](https://img.shields.io/github/last-commit/ychan-alt/crowdsec-cloudflare-list-bouncer)](https://github.com/ychan-alt/crowdsec-cloudflare-list-bouncer/commits/main)
+[![GitHub issues](https://img.shields.io/github/issues/ychan-alt/crowdsec-cloudflare-list-bouncer)](https://github.com/ychan-alt/crowdsec-cloudflare-list-bouncer/issues)
+[![GitHub repo size](https://img.shields.io/github/repo-size/ychan-alt/crowdsec-cloudflare-list-bouncer)](https://github.com/ychan-alt/crowdsec-cloudflare-list-bouncer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 Synchronizes [CrowdSec](https://www.crowdsec.net/) LAPI decisions into [Cloudflare](https://www.cloudflare.com/) Account-level IP Lists to block malicious traffic at the Cloudflare Anycast edge before it reaches origin infrastructure.
@@ -18,11 +18,14 @@ Synchronizes [CrowdSec](https://www.crowdsec.net/) LAPI decisions into [Cloudfla
 
 * **Edge Firewall Integration:** Evaluates traffic at line rate with zero latency overhead and zero request quota consumption using Cloudflare Account-level IP Lists and a single WAF rule: `ip.src in $crowdsec`.
 * **Zero External Dependencies:** Built exclusively with the Go standard library, eliminating third-party supply-chain risks and producing a minimal, self-contained static binary.
-* **Server-Side LAPI Filtering:** Pushes decision origin filters directly to CrowdSec LAPI query parameters (`?origins=...`), eliminating redundant network payloads, memory allocations, and parsing overhead.
+* **Server-Side LAPI Filtering:** Pushes decision origin filters directly to CrowdSec LAPI query parameters (`?origins=...`) when explicit origins are configured, eliminating redundant network payloads.
+* **Priority-Based List Capping (`max_list_items`):** Uses the order of `allowed_origins` as a priority ranking (supporting `"null"` for blocklists with null origin and `"*"` as a catch-all), keeping local detections (`crowdsec`, `cscli`) first and deterministically backfilling remaining slots up to `max_list_items` (e.g., `8000` within Cloudflare's `10,000` limit).
+* **Lossless Subnet Merging & Deduplication:** Subsumes IPs and narrower CIDRs already covered by a broader banned subnet (propagating the highest priority) and merges adjacent sibling CIDRs into parent prefixes within Cloudflare's `/16` (IPv4) and `/48` (IPv6) bounds.
+* **Full Startup Reconciliation & Overlapping Decision Tracking:** Reconciles against Cloudflare's live list on startup and after errors (`ListItems` with `per_page=500` and automatic `10027` cursor-reset retry) to remove stale/orphaned items. Tracks active CrowdSec decisions so overlapping local + blocklist bans remain until all decisions for that IP expire.
 * **Multi-Target Routing & Filtering:** Distributes decisions from a single CrowdSec LAPI stream to multiple Cloudflare accounts and lists with granular origin filtering for local and community blocklists.
-* **Bounded Memory Footprint:** Enforces strict stream response size limits (`max_response_body_mb` / `MAX_RESPONSE_BODY_MB`) to protect against memory exhaustion and OOM kills in resource-constrained environments.
+* **Low-Memory Streaming:** Streams LAPI JSON directly via `encoding/json/v2` `UnmarshalRead` into compact, pointer-free decision structs with interned strings and `max_response_body_mb` / `MAX_RESPONSE_BODY_MB` bounds, reclaiming startup memory via `debug.FreeOSMemory()`.
 * **Address Validation & Normalization:** Enforces valid CIDR prefix boundaries and automatically normalizes single IPv6 addresses to `/64` subnets.
-* **Rate Limiting & Backoff:** Handles Cloudflare API rate limits, write collisions, and transient errors using exponential backoff with jitter.
+* **Rate Limiting, Bulk Operation Polling & Backoff:** Polls Cloudflare `bulk_operations/{operation_id}` to completion between 1,000-item batches and between deletions and additions, and retries `429`/`5xx` responses using exponential backoff with jitter.
 * **Hardened Security Profile:** Enforces strict least-privilege file permissions and full systemd service sandboxing.
 * **Pre-flight Verification:** Validates configuration syntax, API tokens, and list accessibility before starting the daemon.
 
@@ -251,7 +254,7 @@ sudo -u ${APP_USER} mkdir -p /home/${APP_USER}/{config/cloudflare-list-targets.d
 ### 3. Download Configuration and Compose Files
 
 ```bash
-REPO="https://raw.githubusercontent.com/webstudiobond/crowdsec-cloudflare-list-bouncer/main"
+REPO="https://raw.githubusercontent.com/ychan-alt/crowdsec-cloudflare-list-bouncer/main"
 
 sudo -u ${APP_USER} curl -fsSL ${REPO}/docker/docker-compose.yaml -o /home/${APP_USER}/docker-compose.yaml
 sudo -u ${APP_USER} curl -fsSL ${REPO}/docker/.env.example -o /home/${APP_USER}/.env
