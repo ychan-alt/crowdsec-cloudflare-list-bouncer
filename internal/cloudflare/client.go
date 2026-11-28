@@ -18,14 +18,19 @@ import (
 )
 
 const (
-	defaultBaseURL       = "https://api.cloudflare.com/client/v4/"
-	defaultBatchSize     = 1000
-	defaultTimeout       = 30 * time.Second
-	maxResponseBodyBytes = 16 * 1024 * 1024
+	defaultBaseURL          = "https://api.cloudflare.com/client/v4/"
+	defaultBatchSize        = 1000
+	defaultListPageSize     = 1000
+	defaultTimeout          = 30 * time.Second
+	defaultBulkOpPollPeriod = 500 * time.Millisecond
+	defaultBulkOpMaxWait    = 2 * time.Minute
+	maxResponseBodyBytes    = 16 * 1024 * 1024
 )
 
 // ErrListNotFound indicates that the configured Cloudflare list ID does not exist.
 var ErrListNotFound = errors.New("cloudflare list not found")
+
+var bulkOpPollInterval = defaultBulkOpPollPeriod
 
 func defaultJSONMarshal(v any) ([]byte, error) {
 	return json.Marshal(v)
@@ -60,6 +65,18 @@ type DeleteItemsPayload struct {
 type APIError struct {
 	Message string `json:"message"`
 	Code    int    `json:"code"`
+}
+
+// OperationResult holds the asynchronous operation identifier returned by list mutations.
+type OperationResult struct {
+	OperationID string `json:"operation_id"`
+}
+
+// BulkOperationStatus represents the status of an asynchronous Cloudflare list operation.
+type BulkOperationStatus struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Error  string `json:"error"`
 }
 
 // ListCursors holds pagination cursor tokens returned by Cloudflare Rules Lists endpoints.
@@ -163,8 +180,14 @@ func (c *Client) AddItems(ctx context.Context, accountID, listID string, items [
 		}
 
 		path := fmt.Sprintf("accounts/%s/rules/lists/%s/items", accountID, listID)
-		if sendErr := c.doWithRetry(ctx, http.MethodPost, path, payloadBytes, nil); sendErr != nil {
+		var opResp APIResponse[OperationResult]
+		if sendErr := c.doWithRetry(ctx, http.MethodPost, path, payloadBytes, &opResp); sendErr != nil {
 			return fmt.Errorf("add items batch [%d:%d]: %w", i, end, sendErr)
+		}
+		if opResp.Result.OperationID != "" {
+			if waitErr := c.waitForBulkOperation(ctx, accountID, opResp.Result.OperationID); waitErr != nil {
+				return fmt.Errorf("add items batch [%d:%d]: %w", i, end, waitErr)
+			}
 		}
 	}
 
@@ -202,9 +225,9 @@ func (c *Client) ListItems(ctx context.Context, accountID, listID string) ([]Lis
 	cursor := ""
 
 	for {
-		path := fmt.Sprintf("accounts/%s/rules/lists/%s/items", accountID, listID)
+		path := fmt.Sprintf("accounts/%s/rules/lists/%s/items?per_page=%d", accountID, listID, defaultListPageSize)
 		if cursor != "" {
-			path += "?cursor=" + url.QueryEscape(cursor)
+			path += "&cursor=" + url.QueryEscape(cursor)
 		}
 
 		var respEnvelope APIResponse[[]ListItem]
@@ -251,12 +274,49 @@ func (c *Client) DeleteItems(ctx context.Context, accountID, listID string, item
 		}
 
 		path := fmt.Sprintf("accounts/%s/rules/lists/%s/items", accountID, listID)
-		if delErr := c.doWithRetry(ctx, http.MethodDelete, path, payloadBytes, nil); delErr != nil {
+		var opResp APIResponse[OperationResult]
+		if delErr := c.doWithRetry(ctx, http.MethodDelete, path, payloadBytes, &opResp); delErr != nil {
 			return fmt.Errorf("delete items batch [%d:%d]: %w", i, end, delErr)
+		}
+		if opResp.Result.OperationID != "" {
+			if waitErr := c.waitForBulkOperation(ctx, accountID, opResp.Result.OperationID); waitErr != nil {
+				return fmt.Errorf("delete items batch [%d:%d]: %w", i, end, waitErr)
+			}
 		}
 	}
 
 	return nil
+}
+
+func (c *Client) waitForBulkOperation(ctx context.Context, accountID, operationID string) error {
+	deadline := time.Now().Add(defaultBulkOpMaxWait)
+	path := fmt.Sprintf("accounts/%s/rules/lists/bulk_operations/%s", accountID, operationID)
+
+	for {
+		var statusResp APIResponse[BulkOperationStatus]
+		if err := c.doWithRetry(ctx, http.MethodGet, path, nil, &statusResp); err != nil {
+			return fmt.Errorf("poll bulk operation %s: %w", operationID, err)
+		}
+
+		switch statusResp.Result.Status {
+		case "completed":
+			return nil
+		case "failed":
+			return fmt.Errorf("bulk operation %s failed: %s", operationID, statusResp.Result.Error)
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for bulk operation %s (last status: %s)", operationID, statusResp.Result.Status)
+		}
+
+		timer := time.NewTimer(bulkOpPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("wait for bulk operation %s: %w", operationID, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 // TestConnection verifies that the API token is valid and the destination list exists and is accessible.

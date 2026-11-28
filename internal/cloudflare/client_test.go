@@ -208,6 +208,13 @@ func TestAddItems(t *testing.T) {
 						Header:     make(http.Header),
 					}, nil
 				}
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "bulk_operations/") {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{"id":"op_123","status":"completed"}}`)),
+						Header:     make(http.Header),
+					}, nil
+				}
 				if r.Method != http.MethodPost {
 					return &http.Response{
 						StatusCode: http.StatusMethodNotAllowed,
@@ -690,7 +697,14 @@ func TestRetryOnRateLimit(t *testing.T) {
 	t.Parallel()
 
 	var attempts atomic.Int32
-	mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "bulk_operations/") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{"id":"op_ok","status":"completed"}}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
 		current := attempts.Add(1)
 		if current < 3 {
 			return &http.Response{
@@ -857,4 +871,75 @@ func TestListItems_Pagination(t *testing.T) {
 	if len(items) != 2 || items[0].ID != "id1" || items[1].ID != "id2" {
 		t.Fatalf("unexpected items: %+v", items)
 	}
+}
+
+func TestAddAndDeleteItems_BulkOperationPolling(t *testing.T) {
+	t.Parallel()
+
+	t.Run("polls until bulk operation completes", func(t *testing.T) {
+		t.Parallel()
+
+		var pollCalls atomic.Int32
+		mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{"operation_id":"op-123"}}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "bulk_operations/op-123") {
+				n := pollCalls.Add(1)
+				status := "running"
+				if n >= 2 {
+					status = "completed"
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{"id":"op-123","status":"` + status + `"}}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+			return nil, nil
+		})
+
+		client := cloudflare.NewClient("cf-op-tok", &http.Client{Transport: mockTransport})
+		client.SetBaseURL("http://127.0.0.1:8080/")
+
+		err := client.AddItems(context.Background(), "acc1", "list1", []cloudflare.ItemPayload{{IP: "192.0.2.1", Comment: "test"}})
+		if err != nil {
+			t.Fatalf("AddItems() unexpected error: %v", err)
+		}
+		if pollCalls.Load() != 2 {
+			t.Errorf("expected 2 poll calls, got %d", pollCalls.Load())
+		}
+	})
+
+	t.Run("returns error when bulk operation fails", func(t *testing.T) {
+		t.Parallel()
+
+		mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{"operation_id":"op-fail"}}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{"id":"op-fail","status":"failed","error":"quota exceeded"}}`)),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		client := cloudflare.NewClient("cf-op-fail", &http.Client{Transport: mockTransport})
+		client.SetBaseURL("http://127.0.0.1:8080/")
+
+		err := client.DeleteItems(context.Background(), "acc1", "list1", []string{"id1"})
+		if err == nil || !strings.Contains(err.Error(), "quota exceeded") {
+			t.Fatalf("expected bulk operation failed error, got %v", err)
+		}
+	})
 }
