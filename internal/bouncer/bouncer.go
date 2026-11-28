@@ -7,8 +7,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"runtime/debug"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/cloudflare"
@@ -53,13 +54,48 @@ type targetRunner struct {
 	needsReconcile bool
 }
 
+type compactDecision struct {
+	prefix     netip.Prefix
+	originID   uint16
+	typeID     uint16
+	scenarioID uint16
+}
+
+type stringPool struct {
+	index map[string]uint16
+	items []string
+}
+
+func newStringPool() *stringPool {
+	return &stringPool{
+		index: make(map[string]uint16),
+		items: make([]string, 0, 32),
+	}
+}
+
+func (p *stringPool) intern(s string) uint16 {
+	if id, ok := p.index[s]; ok {
+		return id
+	}
+	id := uint16(len(p.items))
+	p.index[s] = id
+	p.items = append(p.items, s)
+	return id
+}
+
+func (p *stringPool) get(id uint16) string {
+	return p.items[id]
+}
+
 // Bouncer encapsulates the state and dependencies required for synchronization.
 type Bouncer struct {
-	csClient        CrowdSecStreamer
-	logger          *slog.Logger
-	activeDecisions map[string]crowdsec.Decision
-	targets         []targetRunner
-	cfg             config.MainConfig
+	csClient    CrowdSecStreamer
+	logger      *slog.Logger
+	strings     *stringPool
+	activeByID  map[int64]compactDecision
+	activeByKey map[string]compactDecision
+	targets     []targetRunner
+	cfg         config.MainConfig
 }
 
 // New constructs an initialized Bouncer with all configured target runners.
@@ -76,11 +112,13 @@ func New(cfg *config.MainConfig, csClient CrowdSecStreamer, cfClientFactory func
 	}
 
 	return &Bouncer{
-		cfg:             *cfg,
-		csClient:        csClient,
-		activeDecisions: make(map[string]crowdsec.Decision),
-		targets:         runners,
-		logger:          logger,
+		cfg:         *cfg,
+		csClient:    csClient,
+		strings:     newStringPool(),
+		activeByID:  make(map[int64]compactDecision),
+		activeByKey: make(map[string]compactDecision),
+		targets:     runners,
+		logger:      logger,
 	}
 }
 
@@ -119,7 +157,8 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 	}
 
 	if startup {
-		clear(b.activeDecisions)
+		clear(b.activeByID)
+		clear(b.activeByKey)
 		for i := range b.targets {
 			b.targets[i].needsReconcile = true
 		}
@@ -130,13 +169,19 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 	}
 
 	b.applyStreamDelta(streamResp)
+	deleted := streamResp.Deleted
+	streamResp = crowdsec.StreamResponse{}
 
 	for i := range b.targets {
 		runner := &b.targets[i]
-		if syncErr := b.syncTarget(ctx, runner, streamResp.Deleted); syncErr != nil {
+		if syncErr := b.syncTarget(ctx, runner, deleted); syncErr != nil {
 			runner.logger.Error("failed applying batch updates", "error", syncErr)
 			runner.needsReconcile = true
 		}
+	}
+
+	if startup {
+		debug.FreeOSMemory()
 	}
 
 	return nil
@@ -153,19 +198,39 @@ func (b *Bouncer) anyTargetNeedsReconcile() bool {
 
 func (b *Bouncer) applyStreamDelta(streamResp crowdsec.StreamResponse) {
 	for i := range streamResp.Deleted {
-		delete(b.activeDecisions, decisionKey(&streamResp.Deleted[i]))
+		d := &streamResp.Deleted[i]
+		if d.ID > 0 {
+			delete(b.activeByID, d.ID)
+		} else {
+			delete(b.activeByKey, fallbackDecisionKey(d))
+		}
 	}
 	for i := range streamResp.New {
-		d := streamResp.New[i]
-		b.activeDecisions[decisionKey(&d)] = d
+		d := &streamResp.New[i]
+		prefix, ok := netutil.NormalizePrefix(d.Scope, d.Value)
+		if !ok {
+			b.logger.Debug("skipping decision with unparseable or out-of-range IP",
+				"scope", d.Scope,
+				"value", d.Value,
+			)
+			continue
+		}
+		cd := compactDecision{
+			prefix:     prefix,
+			originID:   b.strings.intern(d.Origin),
+			typeID:     b.strings.intern(d.Type),
+			scenarioID: b.strings.intern(d.Scenario),
+		}
+		if d.ID > 0 {
+			b.activeByID[d.ID] = cd
+		} else {
+			b.activeByKey[fallbackDecisionKey(d)] = cd
+		}
 	}
 }
 
-func decisionKey(d *crowdsec.Decision) string {
-	if d.ID > 0 {
-		return "id:" + strconv.FormatInt(d.ID, 10)
-	}
-	return "k:" + d.Origin + "|" + d.Type + "|" + d.Scope + "|" + d.Value + "|" + d.Scenario
+func fallbackDecisionKey(d *crowdsec.Decision) string {
+	return d.Origin + "|" + d.Type + "|" + d.Scope + "|" + d.Value + "|" + d.Scenario
 }
 
 func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicitDeleted []crowdsec.Decision) error {
@@ -219,30 +284,9 @@ func normalizeCachedIP(raw string) string {
 }
 
 func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem {
-	entries := make([]netutil.PrefixEntry, 0, len(b.activeDecisions))
-	for _, d := range b.activeDecisions {
-		prio, ok := decisionPriority(&runner.cfg, d.Origin, d.Type)
-		if !ok {
-			continue
-		}
-
-		prefix, valid := netutil.NormalizePrefix(d.Scope, d.Value)
-		if !valid {
-			b.logger.Debug("skipping decision with unparseable or out-of-range IP",
-				"scope", d.Scope,
-				"value", d.Value,
-			)
-			continue
-		}
-
-		entries = append(entries, netutil.PrefixEntry{
-			Prefix:   prefix,
-			Priority: prio,
-			Comment:  fmt.Sprintf("%s:%s", runner.cfg.CFCommentPrefix, d.Scenario),
-			Origin:   d.Origin,
-			Scenario: d.Scenario,
-		})
-	}
+	entries := make([]netutil.PrefixEntry, 0, len(b.activeByID)+len(b.activeByKey))
+	appendAllowedEntries(b.strings, runner, b.activeByID, &entries)
+	appendAllowedEntries(b.strings, runner, b.activeByKey, &entries)
 
 	merged := netutil.MergePrefixes(entries)
 	if runner.cfg.MaxListItems > 0 && len(merged) > runner.cfg.MaxListItems {
@@ -263,6 +307,25 @@ func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem 
 		}
 	}
 	return desired
+}
+
+func appendAllowedEntries[K comparable](pool *stringPool, runner *targetRunner, decisions map[K]compactDecision, entries *[]netutil.PrefixEntry) {
+	for _, cd := range decisions {
+		origin := pool.get(cd.originID)
+		dType := pool.get(cd.typeID)
+		prio, ok := decisionPriority(&runner.cfg, origin, dType)
+		if !ok {
+			continue
+		}
+		scenario := pool.get(cd.scenarioID)
+		*entries = append(*entries, netutil.PrefixEntry{
+			Prefix:   cd.prefix,
+			Priority: prio,
+			Comment:  fmt.Sprintf("%s:%s", runner.cfg.CFCommentPrefix, scenario),
+			Origin:   origin,
+			Scenario: scenario,
+		})
+	}
 }
 
 func compareByPriority(a, b netutil.PrefixEntry) int {

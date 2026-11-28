@@ -159,19 +159,18 @@ func (c *Client) StreamDecisions(ctx context.Context, startup bool) (StreamRespo
 			}
 		}()
 
-		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBodyBytes))
-		if readErr != nil {
-			return fmt.Errorf("read stream body: %w", readErr)
-		}
-
 		if resp.StatusCode != http.StatusOK {
+			errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if readErr != nil {
+				return fmt.Errorf("read stream error body: %w", readErr)
+			}
 			return &APIError{
 				StatusCode: resp.StatusCode,
-				Message:    strings.TrimSpace(string(bodyBytes)),
+				Message:    strings.TrimSpace(string(errBytes)),
 			}
 		}
 
-		if unmarshalErr := json.Unmarshal(bodyBytes, &result); unmarshalErr != nil {
+		if unmarshalErr := json.UnmarshalRead(io.LimitReader(resp.Body, c.maxResponseBodyBytes), &result); unmarshalErr != nil {
 			return fmt.Errorf("unmarshal stream response: %w", unmarshalErr)
 		}
 
