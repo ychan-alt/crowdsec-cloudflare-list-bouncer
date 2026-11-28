@@ -26,6 +26,13 @@ type CrowdSecStreamer interface {
 	StreamDecisions(ctx context.Context, startup bool) (crowdsec.StreamResponse, error)
 }
 
+// CrowdSecDecisionLister optionally supplements StreamDecisions with origin-filtered
+// /v1/decisions queries so LAPI server-side deduplication cannot hide shorter-lived
+// high-priority decisions behind longer-lived wildcard/blocklist decisions.
+type CrowdSecDecisionLister interface {
+	ListDecisions(ctx context.Context, origins []string) ([]crowdsec.Decision, error)
+}
+
 // CloudflareListManager abstracts account list modifications for testing and decoupling.
 type CloudflareListManager interface {
 	AddItems(ctx context.Context, accountID, listID string, items []cloudflare.ItemPayload) error
@@ -54,6 +61,7 @@ type targetRunner struct {
 	cooldownUntil  time.Time
 	cfg            config.TargetConfig
 	needsReconcile bool
+	cacheSynced    bool
 }
 
 type compactDecision struct {
@@ -91,13 +99,15 @@ func (p *stringPool) get(id int) string {
 
 // Bouncer encapsulates the state and dependencies required for synchronization.
 type Bouncer struct {
-	csClient    CrowdSecStreamer
-	logger      *slog.Logger
-	strings     *stringPool
-	activeByID  map[int64]compactDecision
-	activeByKey map[string]compactDecision
-	targets     []targetRunner
-	cfg         config.MainConfig
+	csClient          CrowdSecStreamer
+	logger            *slog.Logger
+	strings           *stringPool
+	activeByID        map[int64]compactDecision
+	activeByKey       map[string]compactDecision
+	priorityOrigins   []string
+	priorityDecisions []compactDecision
+	targets           []targetRunner
+	cfg               config.MainConfig
 }
 
 // New constructs an initialized Bouncer with all configured target runners.
@@ -114,14 +124,40 @@ func New(cfg *config.MainConfig, csClient CrowdSecStreamer, cfClientFactory func
 	}
 
 	return &Bouncer{
-		cfg:         *cfg,
-		csClient:    csClient,
-		strings:     newStringPool(),
-		activeByID:  make(map[int64]compactDecision),
-		activeByKey: make(map[string]compactDecision),
-		targets:     runners,
-		logger:      logger,
+		cfg:             *cfg,
+		csClient:        csClient,
+		strings:         newStringPool(),
+		activeByID:      make(map[int64]compactDecision),
+		activeByKey:     make(map[string]compactDecision),
+		priorityOrigins: collectPriorityOrigins(cfg.Targets),
+		targets:         runners,
+		logger:          logger,
 	}
+}
+
+func collectPriorityOrigins(targets []config.TargetConfig) []string {
+	originSet := make(map[string]struct{})
+	for i := range targets {
+		t := &targets[i]
+		if !t.HasWildcardOrigin {
+			continue
+		}
+		for origin, prio := range t.OriginPriority {
+			if origin == "" || prio >= t.WildcardPriority {
+				continue
+			}
+			originSet[origin] = struct{}{}
+		}
+	}
+	if len(originSet) == 0 {
+		return nil
+	}
+	origins := make([]string, 0, len(originSet))
+	for origin := range originSet {
+		origins = append(origins, origin)
+	}
+	slices.Sort(origins)
+	return origins
 }
 
 // Run executes the continuous synchronization loop until the context is canceled.
@@ -165,12 +201,15 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 		)
 		clear(b.activeByID)
 		clear(b.activeByKey)
+		b.priorityDecisions = nil
 		for i := range b.targets {
 			b.targets[i].needsReconcile = true
 		}
 	}
 
-	if len(streamResp.New) == 0 && len(streamResp.Deleted) == 0 && !b.anyTargetNeedsReconcile() {
+	priorityChanged := b.refreshPriorityDecisions(ctx)
+
+	if len(streamResp.New) == 0 && len(streamResp.Deleted) == 0 && !priorityChanged && !b.anyTargetNeedsReconcile() {
 		return nil
 	}
 
@@ -182,14 +221,7 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 			continue
 		}
 		if syncErr := b.syncTarget(ctx, runner, streamResp.Deleted); syncErr != nil {
-			var cfErr *cloudflare.ResponseError
-			if errors.As(syncErr, &cfErr) && cfErr.StatusCode == 429 && cfErr.RetryAfter > 0 {
-				runner.cooldownUntil = time.Now().Add(cfErr.RetryAfter)
-				runner.logger.Warn("cloudflare rate limited, pausing target sync", "retry_after", cfErr.RetryAfter)
-			} else {
-				runner.logger.Error("failed applying batch updates", "error", syncErr)
-			}
-			runner.needsReconcile = true
+			handleSyncTargetError(runner, syncErr)
 		} else {
 			runner.cooldownUntil = time.Time{}
 		}
@@ -200,6 +232,67 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 	}
 
 	return nil
+}
+
+func handleSyncTargetError(runner *targetRunner, syncErr error) {
+	var cfErr *cloudflare.ResponseError
+	if errors.As(syncErr, &cfErr) && cfErr.StatusCode == 429 && cfErr.RetryAfter > 0 {
+		runner.cooldownUntil = time.Now().Add(cfErr.RetryAfter)
+		runner.logger.Warn("cloudflare rate limited, pausing target sync", "retry_after", cfErr.RetryAfter)
+	} else {
+		runner.logger.Error("failed applying batch updates", "error", syncErr)
+	}
+	runner.needsReconcile = true
+}
+
+func (b *Bouncer) refreshPriorityDecisions(ctx context.Context) bool {
+	if len(b.priorityOrigins) == 0 {
+		return false
+	}
+	lister, ok := b.csClient.(CrowdSecDecisionLister)
+	if !ok {
+		return false
+	}
+	decisions, err := lister.ListDecisions(ctx, b.priorityOrigins)
+	if err != nil {
+		b.logger.Warn("failed fetching priority origin decisions", "origins", b.priorityOrigins, "error", err)
+		return false
+	}
+	next := make([]compactDecision, 0, len(decisions))
+	for i := range decisions {
+		d := &decisions[i]
+		prefix, valid := netutil.NormalizePrefix(d.Scope, d.Value)
+		if !valid {
+			continue
+		}
+		next = append(next, compactDecision{
+			prefix:     prefix,
+			originID:   b.strings.intern(d.Origin),
+			typeID:     b.strings.intern(d.Type),
+			scenarioID: b.strings.intern(d.Scenario),
+		})
+	}
+	slices.SortFunc(next, compareCompactDecision)
+	next = slices.Compact(next)
+	changed := !slices.Equal(b.priorityDecisions, next)
+	b.priorityDecisions = next
+	return changed
+}
+
+func compareCompactDecision(a, b compactDecision) int {
+	if c := a.prefix.Addr().Compare(b.prefix.Addr()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.prefix.Bits(), b.prefix.Bits()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.originID, b.originID); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.typeID, b.typeID); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.scenarioID, b.scenarioID)
 }
 
 func (b *Bouncer) anyTargetNeedsReconcile() bool {
@@ -259,7 +352,7 @@ func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicit
 	}
 
 	var deletions []deletionItem
-	if reconciling {
+	if reconciling || runner.cacheSynced {
 		deletions = b.collectDeletions(runner, desired, nil)
 	} else {
 		deletions = b.collectDeletions(runner, desired, explicitDeleted)
@@ -300,6 +393,7 @@ func (b *Bouncer) refreshCacheFromCloudflare(ctx context.Context, runner *target
 	for _, item := range items {
 		runner.cfCache[normalizeCachedIP(item.IP)] = item.ID
 	}
+	runner.cacheSynced = true
 	return nil
 }
 
@@ -314,9 +408,10 @@ func normalizeCachedIP(raw string) string {
 }
 
 func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem {
-	entries := make([]netutil.PrefixEntry, 0, len(b.activeByID)+len(b.activeByKey))
+	entries := make([]netutil.PrefixEntry, 0, len(b.activeByID)+len(b.activeByKey)+len(b.priorityDecisions))
 	appendAllowedEntries(b.strings, runner, b.activeByID, &entries)
 	appendAllowedEntries(b.strings, runner, b.activeByKey, &entries)
+	appendAllowedSlice(b.strings, runner, b.priorityDecisions, &entries)
 
 	merged := netutil.MergePrefixes(entries)
 	selected := merged
@@ -359,6 +454,26 @@ func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem 
 
 func appendAllowedEntries[K comparable](pool *stringPool, runner *targetRunner, decisions map[K]compactDecision, entries *[]netutil.PrefixEntry) {
 	for _, cd := range decisions {
+		origin := pool.get(cd.originID)
+		dType := pool.get(cd.typeID)
+		prio, ok := decisionPriority(&runner.cfg, origin, dType)
+		if !ok {
+			continue
+		}
+		scenario := pool.get(cd.scenarioID)
+		*entries = append(*entries, netutil.PrefixEntry{
+			Prefix:   cd.prefix,
+			Priority: prio,
+			Comment:  fmt.Sprintf("%s:%s", runner.cfg.CFCommentPrefix, scenario),
+			Origin:   origin,
+			Scenario: scenario,
+		})
+	}
+}
+
+func appendAllowedSlice(pool *stringPool, runner *targetRunner, decisions []compactDecision, entries *[]netutil.PrefixEntry) {
+	for i := range decisions {
+		cd := decisions[i]
 		origin := pool.get(cd.originID)
 		dType := pool.get(cd.typeID)
 		prio, ok := decisionPriority(&runner.cfg, origin, dType)

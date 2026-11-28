@@ -533,3 +533,65 @@ func TestNewClient_OriginsCloned(t *testing.T) {
 		t.Errorf("expected cloned origins 'sensor,scanner', got %q", got)
 	}
 }
+
+func TestListDecisions(t *testing.T) {
+	t.Parallel()
+
+	const originCrowdSec = "crowdsec"
+
+	t.Run("filters by origins and parses decisions", func(t *testing.T) {
+		t.Parallel()
+
+		var capturedURL string
+		mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			capturedURL = r.URL.String()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: io.NopCloser(strings.NewReader(`[
+					{"id": 10, "origin": "crowdsec", "type": "ban", "scope": "Ip", "value": "103.190.0.126", "scenario": "http-bf"}
+				]`)),
+				Header: make(http.Header),
+			}, nil
+		})
+
+		client := crowdsec.NewClient("http://127.0.0.1:8080", "test-key", "0.4.10", nil, 0, &http.Client{Transport: mockTransport})
+		got, err := client.ListDecisions(context.Background(), []string{originCrowdSec, "cscli"})
+		if err != nil {
+			t.Fatalf("ListDecisions() error = %v", err)
+		}
+		if len(got) != 1 || got[0].Value != "103.190.0.126" || got[0].Origin != originCrowdSec {
+			t.Fatalf("unexpected decisions: %+v", got)
+		}
+		parsedURL, err := url.Parse(capturedURL)
+		if err != nil {
+			t.Fatalf("url.Parse() error = %v", err)
+		}
+		if parsedURL.Path != "/v1/decisions" {
+			t.Errorf("path = %q, want /v1/decisions", parsedURL.Path)
+		}
+		if parsedURL.Query().Get("origins") != "crowdsec,cscli" {
+			t.Errorf("origins = %q, want crowdsec,cscli", parsedURL.Query().Get("origins"))
+		}
+	})
+
+	t.Run("handles null response cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`null`)),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		client := crowdsec.NewClient("http://127.0.0.1:8080", "test-key", "0.4.10", nil, 0, &http.Client{Transport: mockTransport})
+		got, err := client.ListDecisions(context.Background(), []string{originCrowdSec})
+		if err != nil {
+			t.Fatalf("ListDecisions() error = %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("expected 0 decisions for null payload, got %d", len(got))
+		}
+	})
+}

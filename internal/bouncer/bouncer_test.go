@@ -15,9 +15,14 @@ import (
 )
 
 const (
-	testTypeBan        = "ban"
-	testOriginCrowdSec = "crowdsec"
-	testScenarioSSHBF  = "ssh-bf"
+	testTypeBan               = "ban"
+	testOriginCrowdSec        = "crowdsec"
+	testOriginCSCLI           = "cscli"
+	testOriginBlocklistImport = "blocklist-import"
+	testScopeRange            = "Range"
+	testScenarioSSHBF         = "ssh-bf"
+	testScenarioIPsum         = "ipsum"
+	testScenarioHTTP403       = "http-403-bf"
 )
 
 type mockCSStreamer struct {
@@ -108,7 +113,7 @@ func TestSyncTick_MultiTargetFiltering(t *testing.T) {
 			streamResp := crowdsec.StreamResponse{
 				New: []crowdsec.Decision{
 					{Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "192.0.2.1", Scenario: testScenarioSSHBF, ID: 1},
-					{Origin: "cscli", Type: "custom_block", Scope: "Ip", Value: "2001:db8:1234:5678::1", Scenario: "manual-ban", ID: 2},
+					{Origin: testOriginCSCLI, Type: "custom_block", Scope: "Ip", Value: "2001:db8:1234:5678::1", Scenario: "manual-ban", ID: 2},
 					{Origin: "CAPI", Type: "captcha", Scope: "Ip", Value: "198.51.100.1", Scenario: "community-blocklist", ID: 3},
 				},
 				Deleted: []crowdsec.Decision{
@@ -122,7 +127,7 @@ func TestSyncTick_MultiTargetFiltering(t *testing.T) {
 				CFAccountID:             "acc-multi-1",
 				CFListID:                "list-multi-1",
 				CFCommentPrefix:         "cs",
-				AllowedOriginsSet:       map[string]struct{}{"local_agent": {}, "cscli": {}},
+				AllowedOriginsSet:       map[string]struct{}{"local_agent": {}, testOriginCSCLI: {}},
 				AllowedDecisionTypesSet: map[string]struct{}{"custom_block": {}, "manual_remediation": {}},
 			}
 
@@ -271,7 +276,7 @@ func TestDecisionNormalizationAndFiltering(t *testing.T) {
 			name: "unparseable or wide IP decisions are skipped",
 			newDec: []crowdsec.Decision{
 				{Origin: "parser", Type: "drop", Scope: "Ip", Value: "not-an-ip", Scenario: "bad-syntax"},
-				{Origin: "analyzer", Type: "isolate", Scope: "Range", Value: "10.0.0.0/8", Scenario: "disallowed-wide-cidr"},
+				{Origin: "analyzer", Type: "isolate", Scope: testScopeRange, Value: "10.0.0.0/8", Scenario: "disallowed-wide-cidr"},
 			},
 			delDec: []crowdsec.Decision{
 				{Origin: "filter", Type: "reject", Scope: "Country", Value: "US", Scenario: "unsupported-scope"},
@@ -675,5 +680,149 @@ func TestSyncTick_SkipsFindItemByIPAfterFreshListReconcile(t *testing.T) {
 	}
 	if len(mockCF.deletedItems) != 0 {
 		t.Errorf("expected 0 deletions for IP absent from fresh ListItems, got %v", mockCF.deletedItems)
+	}
+}
+
+type mockCSStreamerWithList struct {
+	err           error
+	listErr       error
+	resp          crowdsec.StreamResponse
+	listDecisions []crowdsec.Decision
+	lastOrigins   []string
+}
+
+func (m *mockCSStreamerWithList) StreamDecisions(_ context.Context, _ bool) (crowdsec.StreamResponse, error) {
+	return m.resp, m.err
+}
+
+func (m *mockCSStreamerWithList) ListDecisions(_ context.Context, origins []string) ([]crowdsec.Decision, error) {
+	m.lastOrigins = origins
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	return m.listDecisions, nil
+}
+
+func TestSyncTick_PriorityOriginOverlayPromotesDuplicateAndCoveringCIDR(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-priority-overlay",
+		CFApiToken:              "tok-po",
+		CFAccountID:             "acc-po",
+		CFListID:                "list-po",
+		CFCommentPrefix:         "cs",
+		MaxListItems:            2,
+		HasWildcardOrigin:       true,
+		WildcardPriority:        2,
+		AllowedOrigins:          []string{testOriginCrowdSec, testOriginCSCLI, "*"},
+		OriginPriority:          map[string]int{testOriginCrowdSec: 0, testOriginCSCLI: 1},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+	// Stream returns only blocklist-import (simulating LAPI deduplicating shorter local bans
+	// behind longer blocklist decisions), plus a larger /16 blocklist CIDR that would otherwise
+	// crowd out smaller entries under MaxListItems=2.
+	mockCS := &mockCSStreamerWithList{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: testScopeRange, Value: "198.18.0.0/16", Scenario: "firehol"},
+				{ID: 2, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: testScopeRange, Value: "198.51.100.0/24", Scenario: "firehol"},
+				{ID: 3, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: "103.190.0.126", Scenario: testScenarioIPsum},
+			},
+		},
+		listDecisions: []crowdsec.Decision{
+			// Exact same IP as blocklist-import /32 -> must be promoted to Priority 0.
+			{ID: 100, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "103.190.0.126", Scenario: testScenarioHTTP403},
+			// Single IP covered by blocklist-import 198.51.100.0/24 -> /24 must be promoted to Priority 0!
+			{ID: 101, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.42", Scenario: testScenarioHTTP403},
+		},
+	}
+	mockCF := &mockCFManager{foundUUID: "uuid-evict"}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("startup SyncTick() error = %v", err)
+	}
+	if len(mockCS.lastOrigins) != 2 || mockCS.lastOrigins[0] != testOriginCrowdSec || mockCS.lastOrigins[1] != testOriginCSCLI {
+		t.Fatalf("expected priority origins [crowdsec cscli], got %v", mockCS.lastOrigins)
+	}
+	if len(mockCF.addedItems) != 2 {
+		t.Fatalf("expected 2 items added, got %d: %+v", len(mockCF.addedItems), mockCF.addedItems)
+	}
+	gotIPs := map[string]bool{
+		mockCF.addedItems[0].IP: true,
+		mockCF.addedItems[1].IP: true,
+	}
+	if !gotIPs["103.190.0.126"] || !gotIPs["198.51.100.0/24"] {
+		t.Fatalf("expected 103.190.0.126 and promoted 198.51.100.0/24, got %+v", mockCF.addedItems)
+	}
+
+	// Local ban on 103.190.0.126 expires while stream returns empty (blocklist still active).
+	// Priority overlay change must trigger sync, evict 103.190.0.126, and backfill 198.18.0.0/16.
+	mockCF.addedItems = nil
+	mockCS.resp = crowdsec.StreamResponse{}
+	mockCS.listDecisions = []crowdsec.Decision{
+		{ID: 101, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.42", Scenario: testScenarioHTTP403},
+	}
+	if err := b.SyncTick(context.Background(), false); err != nil {
+		t.Fatalf("steady SyncTick() error = %v", err)
+	}
+	if len(mockCF.deletedItems) != 1 {
+		t.Fatalf("expected 1 deletion after local ban expiry, got %d", len(mockCF.deletedItems))
+	}
+	if len(mockCF.addedItems) != 1 || mockCF.addedItems[0].IP != "198.18.0.0/16" {
+		t.Fatalf("expected 198.18.0.0/16 backfill, got %+v", mockCF.addedItems)
+	}
+}
+
+func TestSyncTick_SteadyStateSkipsExplicitDeletedWhenCacheSynced(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-cache-synced",
+		CFApiToken:              "tok-cs",
+		CFAccountID:             "acc-cs",
+		CFListID:                "list-cs",
+		CFCommentPrefix:         "cs",
+		MaxListItems:            1,
+		HasWildcardOrigin:       true,
+		WildcardPriority:        1,
+		AllowedOrigins:          []string{testOriginCrowdSec, "*"},
+		OriginPriority:          map[string]int{testOriginCrowdSec: 0},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+	mockCS := &mockCSStreamer{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testLocalIP10, Scenario: testScenarioSSHBF},
+				{ID: 2, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.99", Scenario: testScenarioIPsum},
+			},
+		},
+	}
+	mockCF := &mockCFManager{
+		listItems: []cloudflare.ListItem{{ID: "id-local", IP: testLocalIP10}},
+		findErr:   errors.New("FindItemByIP must not be called for capped IP absent from synced cfCache"),
+	}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("startup SyncTick() error = %v", err)
+	}
+
+	// Now the capped blocklist IP expires on a steady-state tick.
+	mockCS.resp = crowdsec.StreamResponse{
+		Deleted: []crowdsec.Decision{
+			{ID: 2, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.99", Scenario: testScenarioIPsum},
+		},
+	}
+	if err := b.SyncTick(context.Background(), false); err != nil {
+		t.Fatalf("steady SyncTick() error = %v", err)
+	}
+	if len(mockCF.deletedItems) != 0 {
+		t.Errorf("expected 0 deletions for capped IP absent from cfCache, got %v", mockCF.deletedItems)
 	}
 }

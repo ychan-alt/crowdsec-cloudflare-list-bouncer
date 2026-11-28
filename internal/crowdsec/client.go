@@ -184,6 +184,67 @@ func (c *Client) StreamDecisions(ctx context.Context, startup bool) (StreamRespo
 	return result, nil
 }
 
+// ListDecisions fetches active decisions from the non-stream /v1/decisions endpoint
+// filtered by the provided origins without advancing the bouncer's stream cursor.
+func (c *Client) ListDecisions(ctx context.Context, origins []string) ([]Decision, error) {
+	u, parseErr := url.Parse(c.baseURL + "v1/decisions")
+	if parseErr != nil {
+		return nil, fmt.Errorf("parse decisions url: %w", parseErr)
+	}
+
+	if len(origins) > 0 {
+		q := u.Query()
+		q.Set("origins", strings.Join(origins, ","))
+		u.RawQuery = q.Encode()
+	}
+	endpoint := u.String()
+
+	var result []Decision
+	err := retry.Do(ctx, 5, 500*time.Millisecond, 10*time.Second, func(opCtx context.Context) (opErr error) {
+		req, reqErr := newRequestWithContext(opCtx, http.MethodGet, endpoint, http.NoBody)
+		if reqErr != nil {
+			return fmt.Errorf("create decisions request: %w", reqErr)
+		}
+
+		req.Header.Set("X-Api-Key", c.apiKey)
+		req.Header.Set("User-Agent", c.userAgent)
+
+		resp, doErr := c.httpClient.Do(req)
+		if doErr != nil {
+			return fmt.Errorf("execute decisions request: %w", doErr)
+		}
+		defer func() {
+			if closeErr := resp.Body.Close(); closeErr != nil && opErr == nil {
+				opErr = fmt.Errorf("close decisions response body: %w", closeErr)
+			}
+		}()
+
+		if resp.StatusCode != http.StatusOK {
+			errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if readErr != nil {
+				return fmt.Errorf("read decisions error body: %w", readErr)
+			}
+			return &APIError{
+				StatusCode: resp.StatusCode,
+				Message:    strings.TrimSpace(string(errBytes)),
+			}
+		}
+
+		result = nil
+		if unmarshalErr := json.UnmarshalRead(io.LimitReader(resp.Body, c.maxResponseBodyBytes), &result); unmarshalErr != nil {
+			return fmt.Errorf("unmarshal decisions response: %w", unmarshalErr)
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("list decisions: %w", err)
+	}
+
+	return result, nil
+}
+
 // TestConnection validates credentials and connectivity against the LAPI stream endpoint.
 func (c *Client) TestConnection(ctx context.Context) (err error) {
 	u, parseErr := url.Parse(c.baseURL + "v1/decisions/stream")
