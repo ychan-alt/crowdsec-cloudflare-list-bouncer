@@ -109,6 +109,11 @@ func mergeFamily(entries []PrefixEntry, minBits int) []PrefixEntry {
 		return a.Priority - b.Priority
 	})
 
+	filtered := deduplicateSubsumed(entries)
+	return aggregateSiblings(filtered, minBits)
+}
+
+func deduplicateSubsumed(entries []PrefixEntry) []PrefixEntry {
 	filtered := make([]PrefixEntry, 0, len(entries))
 	for _, cur := range entries {
 		if len(filtered) > 0 {
@@ -125,7 +130,10 @@ func mergeFamily(entries []PrefixEntry, minBits int) []PrefixEntry {
 		}
 		filtered = append(filtered, cur)
 	}
+	return filtered
+}
 
+func aggregateSiblings(filtered []PrefixEntry, minBits int) []PrefixEntry {
 	merged := make([]PrefixEntry, 0, len(filtered))
 	for _, cur := range filtered {
 		merged = append(merged, cur)
@@ -148,7 +156,6 @@ func mergeFamily(entries []PrefixEntry, minBits int) []PrefixEntry {
 			merged = merged[:len(merged)-1]
 		}
 	}
-
 	return merged
 }
 

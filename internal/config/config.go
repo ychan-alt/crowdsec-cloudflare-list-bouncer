@@ -244,6 +244,11 @@ func loadTargetFile(path string) (target TargetConfig, err error) {
 		return TargetConfig{}, fmt.Errorf("%w: cf_list_id in %s", ErrMissingRequiredField, path)
 	}
 
+	populateTargetOriginsAndTypes(&target)
+	return target, nil
+}
+
+func populateTargetOriginsAndTypes(target *TargetConfig) {
 	for idx, origin := range target.AllowedOrigins {
 		trimmed := strings.TrimSpace(origin)
 		if trimmed == "*" {
@@ -265,8 +270,6 @@ func loadTargetFile(path string) (target TargetConfig, err error) {
 	for _, dType := range target.AllowedDecisionTypes {
 		target.AllowedDecisionTypesSet[dType] = struct{}{}
 	}
-
-	return target, nil
 }
 
 func applyTargetScalar(target *TargetConfig, key, val string) error {

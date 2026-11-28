@@ -835,6 +835,8 @@ func TestDoWithRetry_InvalidURL(t *testing.T) {
 	}
 }
 
+const testListItemID1 = "id1"
+
 func TestListItems_Pagination(t *testing.T) {
 	t.Parallel()
 
@@ -871,7 +873,7 @@ func TestListItems_Pagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListItems() unexpected error: %v", err)
 	}
-	if len(items) != 2 || items[0].ID != "id1" || items[1].ID != "id2" {
+	if len(items) != 2 || items[0].ID != testListItemID1 || items[1].ID != "id2" {
 		t.Fatalf("unexpected items: %+v", items)
 	}
 }
@@ -904,7 +906,7 @@ func TestAddAndDeleteItems_BulkOperationPolling(t *testing.T) {
 				}, nil
 			}
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
-			return nil, nil
+			return nil, errors.New("unexpected request")
 		})
 
 		client := cloudflare.NewClient("cf-op-tok", &http.Client{Transport: mockTransport})
@@ -940,7 +942,7 @@ func TestAddAndDeleteItems_BulkOperationPolling(t *testing.T) {
 		client := cloudflare.NewClient("cf-op-fail", &http.Client{Transport: mockTransport})
 		client.SetBaseURL("http://127.0.0.1:8080/")
 
-		err := client.DeleteItems(context.Background(), "acc1", "list1", []string{"id1"})
+		err := client.DeleteItems(context.Background(), "acc1", "list1", []string{testListItemID1})
 		if err == nil || !strings.Contains(err.Error(), "quota exceeded") {
 			t.Fatalf("expected bulk operation failed error, got %v", err)
 		}
@@ -985,7 +987,7 @@ func TestListItems_ExpiredCursorResetsFromStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListItems() unexpected error after cursor reset: %v", err)
 	}
-	if len(items) != 1 || items[0].ID != "id1" {
+	if len(items) != 1 || items[0].ID != testListItemID1 {
 		t.Fatalf("unexpected items: %+v", items)
 	}
 }

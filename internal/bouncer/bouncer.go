@@ -56,34 +56,34 @@ type targetRunner struct {
 
 type compactDecision struct {
 	prefix     netip.Prefix
-	originID   uint16
-	typeID     uint16
-	scenarioID uint16
+	originID   int
+	typeID     int
+	scenarioID int
 }
 
 type stringPool struct {
-	index map[string]uint16
+	index map[string]int
 	items []string
 }
 
 func newStringPool() *stringPool {
 	return &stringPool{
-		index: make(map[string]uint16),
+		index: make(map[string]int),
 		items: make([]string, 0, 32),
 	}
 }
 
-func (p *stringPool) intern(s string) uint16 {
+func (p *stringPool) intern(s string) int {
 	if id, ok := p.index[s]; ok {
 		return id
 	}
-	id := uint16(len(p.items))
+	id := len(p.items)
 	p.index[s] = id
 	p.items = append(p.items, s)
 	return id
 }
 
-func (p *stringPool) get(id uint16) string {
+func (p *stringPool) get(id int) string {
 	return p.items[id]
 }
 
@@ -169,12 +169,10 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 	}
 
 	b.applyStreamDelta(streamResp)
-	deleted := streamResp.Deleted
-	streamResp = crowdsec.StreamResponse{}
 
 	for i := range b.targets {
 		runner := &b.targets[i]
-		if syncErr := b.syncTarget(ctx, runner, deleted); syncErr != nil {
+		if syncErr := b.syncTarget(ctx, runner, streamResp.Deleted); syncErr != nil {
 			runner.logger.Error("failed applying batch updates", "error", syncErr)
 			runner.needsReconcile = true
 		}
@@ -289,13 +287,31 @@ func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem 
 	appendAllowedEntries(b.strings, runner, b.activeByKey, &entries)
 
 	merged := netutil.MergePrefixes(entries)
+	selected := merged
 	if runner.cfg.MaxListItems > 0 && len(merged) > runner.cfg.MaxListItems {
-		slices.SortFunc(merged, compareByPriority)
-		merged = merged[:runner.cfg.MaxListItems]
+		ptrs := make([]*netutil.PrefixEntry, len(merged))
+		for i := range merged {
+			ptrs[i] = &merged[i]
+		}
+		slices.SortFunc(ptrs, compareByPriority)
+		desired := make(map[string]additionItem, runner.cfg.MaxListItems)
+		for _, e := range ptrs[:runner.cfg.MaxListItems] {
+			ipStr := netutil.FormatPrefix(e.Prefix)
+			desired[ipStr] = additionItem{
+				Payload: cloudflare.ItemPayload{
+					IP:      ipStr,
+					Comment: e.Comment,
+				},
+				Scenario: e.Scenario,
+				Origin:   e.Origin,
+			}
+		}
+		return desired
 	}
 
-	desired := make(map[string]additionItem, len(merged))
-	for _, e := range merged {
+	desired := make(map[string]additionItem, len(selected))
+	for i := range selected {
+		e := &selected[i]
 		ipStr := netutil.FormatPrefix(e.Prefix)
 		desired[ipStr] = additionItem{
 			Payload: cloudflare.ItemPayload{
@@ -328,7 +344,7 @@ func appendAllowedEntries[K comparable](pool *stringPool, runner *targetRunner, 
 	}
 }
 
-func compareByPriority(a, b netutil.PrefixEntry) int {
+func compareByPriority(a, b *netutil.PrefixEntry) int {
 	if a.Priority != b.Priority {
 		return a.Priority - b.Priority
 	}
