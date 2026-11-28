@@ -5,6 +5,7 @@ package bouncer
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -50,6 +51,7 @@ type targetRunner struct {
 	cfClient       CloudflareListManager
 	logger         *slog.Logger
 	cfCache        map[string]string
+	cooldownUntil  time.Time
 	cfg            config.TargetConfig
 	needsReconcile bool
 }
@@ -157,6 +159,10 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 	}
 
 	if startup {
+		b.logger.Info("fetched initial crowdsec decisions",
+			"new", len(streamResp.New),
+			"deleted", len(streamResp.Deleted),
+		)
 		clear(b.activeByID)
 		clear(b.activeByKey)
 		for i := range b.targets {
@@ -172,9 +178,20 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 
 	for i := range b.targets {
 		runner := &b.targets[i]
+		if !runner.cooldownUntil.IsZero() && time.Now().Before(runner.cooldownUntil) {
+			continue
+		}
 		if syncErr := b.syncTarget(ctx, runner, streamResp.Deleted); syncErr != nil {
-			runner.logger.Error("failed applying batch updates", "error", syncErr)
+			var cfErr *cloudflare.ResponseError
+			if errors.As(syncErr, &cfErr) && cfErr.StatusCode == 429 && cfErr.RetryAfter > 0 {
+				runner.cooldownUntil = time.Now().Add(cfErr.RetryAfter)
+				runner.logger.Warn("cloudflare rate limited, pausing target sync", "retry_after", cfErr.RetryAfter)
+			} else {
+				runner.logger.Error("failed applying batch updates", "error", syncErr)
+			}
 			runner.needsReconcile = true
+		} else {
+			runner.cooldownUntil = time.Time{}
 		}
 	}
 
@@ -233,21 +250,31 @@ func fallbackDecisionKey(d *crowdsec.Decision) string {
 
 func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicitDeleted []crowdsec.Decision) error {
 	desired := b.buildDesiredMap(runner)
+	reconciling := runner.needsReconcile
 
-	if runner.needsReconcile {
+	if reconciling {
 		if err := b.refreshCacheFromCloudflare(ctx, runner); err != nil {
 			return err
 		}
 	}
 
 	deletions := b.collectDeletions(runner, desired, explicitDeleted)
+	additions := b.collectAdditions(runner, desired)
+	if reconciling {
+		runner.logger.Info("reconciled cloudflare list",
+			"desired", len(desired),
+			"cf_cached", len(runner.cfCache),
+			"to_delete", len(deletions),
+			"to_add", len(additions),
+		)
+	}
+
 	if len(deletions) > 0 {
 		if err := b.applyDeletions(ctx, runner, deletions); err != nil {
 			return err
 		}
 	}
 
-	additions := b.collectAdditions(runner, desired)
 	if len(additions) > 0 {
 		if err := b.applyAdditions(ctx, runner, additions); err != nil {
 			return err

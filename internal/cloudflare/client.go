@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,6 +105,7 @@ type ResponseError struct {
 	Message    string
 	Errors     []APIError
 	StatusCode int
+	RetryAfter time.Duration
 }
 
 // Error formats the HTTP status code and any detailed API error descriptions.
@@ -123,8 +125,12 @@ func (e *ResponseError) Error() string {
 }
 
 // IsRetryable returns true when the error represents an asynchronous lock (429) or transient 5xx server error.
+// Long rate-limit windows (Retry-After > 30s) are not retried immediately so the caller can back off.
 func (e *ResponseError) IsRetryable() bool {
-	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+	if e.StatusCode == http.StatusTooManyRequests {
+		return e.RetryAfter <= 30*time.Second
+	}
+	return e.StatusCode >= 500
 }
 
 // Client manages authenticated HTTP requests to the Cloudflare API v4.
@@ -399,16 +405,19 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, body []by
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 			var errEnvelope APIResponse[any]
 			if unmarshalErr := json.Unmarshal(respBytes, &errEnvelope); unmarshalErr == nil && len(errEnvelope.Errors) > 0 {
 				return &ResponseError{
 					StatusCode: resp.StatusCode,
 					Errors:     errEnvelope.Errors,
+					RetryAfter: retryAfter,
 				}
 			}
 			return &ResponseError{
 				StatusCode: resp.StatusCode,
 				Message:    strings.TrimSpace(string(respBytes)),
+				RetryAfter: retryAfter,
 			}
 		}
 
@@ -426,6 +435,14 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, body []by
 	}
 
 	return nil
+}
+
+func parseRetryAfter(val string) time.Duration {
+	secs, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 func deduplicateStrings(items []string) []string {
