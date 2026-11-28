@@ -991,3 +991,54 @@ func TestListItems_ExpiredCursorResetsFromStart(t *testing.T) {
 		t.Fatalf("unexpected items: %+v", items)
 	}
 }
+
+func TestFindItemByIP_DoesNotMatchDifferentSubstringIP(t *testing.T) {
+	t.Parallel()
+
+	mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"id-other","ip":"192.0.2.10"}]}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-substr", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	_, found, err := client.FindItemByIP(context.Background(), "acc1", "list1", "192.0.2.1")
+	if err != nil {
+		t.Fatalf("FindItemByIP() unexpected error: %v", err)
+	}
+	if found {
+		t.Fatalf("expected found=false when only substring match 192.0.2.10 is returned")
+	}
+}
+
+func TestDeleteItems_DeduplicatesIDs(t *testing.T) {
+	t.Parallel()
+
+	var sentCount int
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Fatalf("read body: %v", readErr)
+		}
+		sentCount = strings.Count(string(body), `"id"`)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":{}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-dedup", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	if err := client.DeleteItems(context.Background(), "acc1", "list1", []string{testListItemID1, testListItemID1, "id2", ""}); err != nil {
+		t.Fatalf("DeleteItems() unexpected error: %v", err)
+	}
+	if sentCount != 2 {
+		t.Fatalf("expected 2 deduplicated IDs sent, got %d", sentCount)
+	}
+}

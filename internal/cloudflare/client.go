@@ -197,7 +197,7 @@ func (c *Client) AddItems(ctx context.Context, accountID, listID string, items [
 // FindItemByIP searches for an existing item in the list matching the given IP, returning its UUID if found.
 func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string) (ListItem, bool, error) {
 	escapedIP := url.QueryEscape(ip)
-	path := fmt.Sprintf("accounts/%s/rules/lists/%s/items?search=%s&per_page=1", accountID, listID, escapedIP)
+	path := fmt.Sprintf("accounts/%s/rules/lists/%s/items?search=%s&per_page=100", accountID, listID, escapedIP)
 
 	var respEnvelope APIResponse[[]ListItem]
 	err := c.doWithRetry(ctx, http.MethodGet, path, nil, &respEnvelope)
@@ -205,14 +205,12 @@ func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string)
 		return ListItem{}, false, fmt.Errorf("search item by ip %q: %w", ip, err)
 	}
 
+	normTarget := strings.TrimSuffix(strings.TrimSpace(ip), "/32")
 	for _, item := range respEnvelope.Result {
-		if strings.EqualFold(item.IP, ip) {
+		normItem := strings.TrimSuffix(strings.TrimSpace(item.IP), "/32")
+		if strings.EqualFold(normItem, normTarget) {
 			return item, true, nil
 		}
-	}
-
-	if len(respEnvelope.Result) > 0 {
-		return respEnvelope.Result[0], true, nil
 	}
 
 	return ListItem{}, false, nil
@@ -284,13 +282,14 @@ func isExpiredCursorError(err error) bool {
 
 // DeleteItems removes items from the target list in chunks matching the item UUIDs.
 func (c *Client) DeleteItems(ctx context.Context, accountID, listID string, itemIDs []string) error {
-	if len(itemIDs) == 0 {
+	uniqueIDs := deduplicateStrings(itemIDs)
+	if len(uniqueIDs) == 0 {
 		return nil
 	}
 
-	for i := 0; i < len(itemIDs); i += defaultBatchSize {
-		end := min(i+defaultBatchSize, len(itemIDs))
-		chunkIDs := itemIDs[i:end]
+	for i := 0; i < len(uniqueIDs); i += defaultBatchSize {
+		end := min(i+defaultBatchSize, len(uniqueIDs))
+		chunkIDs := uniqueIDs[i:end]
 
 		entries := make([]DeleteItemEntry, 0, len(chunkIDs))
 		for _, id := range chunkIDs {
@@ -427,4 +426,23 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, body []by
 	}
 
 	return nil
+}
+
+func deduplicateStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
