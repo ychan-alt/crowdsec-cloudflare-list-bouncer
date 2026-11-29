@@ -9,12 +9,35 @@ import (
 )
 
 const (
-	minIPv4PrefixBits = 16
+	minIPv4PrefixBits = 8
 	maxIPv4PrefixBits = 32
-	minIPv6PrefixBits = 48
-	maxIPv6PrefixBits = 64
+	minIPv6PrefixBits = 12
+	maxIPv6PrefixBits = 128
 	ipv6DefaultMask   = 64
 )
+
+var nonPublicPrefixes = []netip.Prefix{
+	// IPv4 non-globally-routable ranges
+	netip.MustParsePrefix("0.0.0.0/8"),      // "This network" / unspecified (RFC 1122)
+	netip.MustParsePrefix("10.0.0.0/8"),     // Private-Use (RFC 1918)
+	netip.MustParsePrefix("100.64.0.0/10"),  // Shared Address Space / CGNAT (RFC 6598)
+	netip.MustParsePrefix("127.0.0.0/8"),    // Loopback (RFC 1122)
+	netip.MustParsePrefix("169.254.0.0/16"), // Link-Local (RFC 3927)
+	netip.MustParsePrefix("172.16.0.0/12"),  // Private-Use (RFC 1918)
+	netip.MustParsePrefix("192.168.0.0/16"), // Private-Use (RFC 1918)
+	netip.MustParsePrefix("198.18.0.0/15"),  // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("224.0.0.0/4"),    // Multicast (RFC 5771)
+	netip.MustParsePrefix("240.0.0.0/4"),    // Reserved / Broadcast (RFC 1112)
+
+	// IPv6 non-globally-routable ranges
+	netip.MustParsePrefix("::/128"),        // Unspecified (RFC 4291)
+	netip.MustParsePrefix("::1/128"),       // Loopback (RFC 4291)
+	netip.MustParsePrefix("::ffff:0:0/96"), // IPv4-mapped IPv6 (RFC 4291)
+	netip.MustParsePrefix("100::/64"),      // Discard-Only (RFC 6666)
+	netip.MustParsePrefix("fc00::/7"),      // Unique-Local / Private (RFC 4193)
+	netip.MustParsePrefix("fe80::/10"),     // Link-Local Unicast (RFC 4291)
+	netip.MustParsePrefix("ff00::/8"),      // Multicast (RFC 4291)
+}
 
 // PrefixEntry associates a normalized IP/CIDR prefix with priority and metadata
 // for deduplication, subnet merging, and priority-based list capping.
@@ -65,7 +88,7 @@ func FormatPrefix(p netip.Prefix) string {
 }
 
 // MergePrefixes deduplicates overlapping prefixes and aggregates adjacent sibling
-// subnets into parent CIDRs within Cloudflare's allowed prefix bounds (/16-/32 IPv4, /48-/64 IPv6).
+// subnets into parent CIDRs within Cloudflare's allowed prefix bounds (/8-/32 IPv4, /12-/64 IPv6).
 func MergePrefixes(entries []PrefixEntry) []PrefixEntry {
 	if len(entries) == 0 {
 		return nil
@@ -165,11 +188,18 @@ func normalizeSingleIPPrefix(val string) (netip.Prefix, bool) {
 		return netip.Prefix{}, false
 	}
 
+	addr = addr.Unmap()
+	var prefix netip.Prefix
 	if addr.Is4() {
-		return netip.PrefixFrom(addr, maxIPv4PrefixBits), true
+		prefix = netip.PrefixFrom(addr, maxIPv4PrefixBits)
+	} else {
+		prefix = netip.PrefixFrom(addr, ipv6DefaultMask).Masked()
 	}
 
-	return netip.PrefixFrom(addr, ipv6DefaultMask).Masked(), true
+	if isNonPublicPrefix(prefix) {
+		return netip.Prefix{}, false
+	}
+	return prefix, true
 }
 
 func normalizeCIDRPrefix(val string) (netip.Prefix, bool) {
@@ -182,14 +212,24 @@ func normalizeCIDRPrefix(val string) (netip.Prefix, bool) {
 	bits := masked.Bits()
 
 	if masked.Addr().Is4() {
-		if bits >= minIPv4PrefixBits && bits <= maxIPv4PrefixBits {
-			return masked, true
+		if bits < minIPv4PrefixBits || bits > maxIPv4PrefixBits || isNonPublicPrefix(masked) {
+			return netip.Prefix{}, false
 		}
-		return netip.Prefix{}, false
-	}
-
-	if bits >= minIPv6PrefixBits && bits <= maxIPv6PrefixBits {
 		return masked, true
 	}
-	return netip.Prefix{}, false
+
+	if bits < minIPv6PrefixBits || bits > maxIPv6PrefixBits {
+		return netip.Prefix{}, false
+	}
+	if bits > ipv6DefaultMask {
+		masked = netip.PrefixFrom(masked.Addr(), ipv6DefaultMask).Masked()
+	}
+	if isNonPublicPrefix(masked) {
+		return netip.Prefix{}, false
+	}
+	return masked, true
+}
+
+func isNonPublicPrefix(p netip.Prefix) bool {
+	return slices.ContainsFunc(nonPublicPrefixes, p.Overlaps)
 }

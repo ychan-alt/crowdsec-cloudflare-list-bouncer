@@ -102,6 +102,30 @@ func TestResponseError_IsRetryable(t *testing.T) {
 			wantRetryable: true,
 		},
 		{
+			err: &cloudflare.ResponseError{
+				StatusCode: http.StatusTooManyRequests,
+				Errors:     []cloudflare.APIError{{Code: cloudflare.ErrorCodeRateLimitExceeded, Message: "you have been ratelimited"}},
+			},
+			name:          "rate limited 429 with code 10040 is not retryable",
+			wantRetryable: false,
+		},
+		{
+			err: &cloudflare.ResponseError{
+				StatusCode: http.StatusTooManyRequests,
+				RetryAfter: 60 * time.Second,
+			},
+			name:          "rate limited 429 with long Retry-After is not retryable",
+			wantRetryable: false,
+		},
+		{
+			err: &cloudflare.ResponseError{
+				StatusCode: http.StatusTooManyRequests,
+				RetryAfter: 10 * time.Second,
+			},
+			name:          "rate limited 429 with short Retry-After is retryable",
+			wantRetryable: true,
+		},
+		{
 			err:           &cloudflare.ResponseError{StatusCode: http.StatusServiceUnavailable},
 			name:          "server error 503 is retryable",
 			wantRetryable: true,
@@ -1040,5 +1064,100 @@ func TestDeleteItems_DeduplicatesIDs(t *testing.T) {
 	}
 	if sentCount != 2 {
 		t.Fatalf("expected 2 deduplicated IDs sent, got %d", sentCount)
+	}
+}
+
+func TestAddItems_RateLimit10040NotRetried(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader(`{"success":false,"errors":[{"code":10040,"message":"you have been ratelimited please wait and try again"}]}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-10040", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	err := client.AddItems(context.Background(), "acc1", "list1", []cloudflare.ItemPayload{{IP: "203.0.113.1"}})
+	if err == nil {
+		t.Fatal("expected error for 429 [10040], got nil")
+	}
+	if attempts.Load() != 1 {
+		t.Errorf("expected 1 attempt without in-loop retries for 10040, got %d", attempts.Load())
+	}
+	var respErr *cloudflare.ResponseError
+	if !errors.As(err, &respErr) || !respErr.HasErrorCode(cloudflare.ErrorCodeRateLimitExceeded) {
+		t.Fatalf("expected ResponseError with code 10040, got %v", err)
+	}
+}
+
+func TestAddItems_ParseRetryAfterHTTPDate(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	retryAt := time.Now().UTC().Add(120 * time.Second).Format(http.TimeFormat)
+	mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		hdr := make(http.Header)
+		hdr.Set("Retry-After", retryAt)
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader(`{"success":false,"errors":[{"code":9999,"message":"rate limited"}]}`)),
+			Header:     hdr,
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-httpdate", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	err := client.AddItems(context.Background(), "acc1", "list1", []cloudflare.ItemPayload{{IP: "203.0.113.2"}})
+	if err == nil {
+		t.Fatal("expected error for 429 with HTTP-date Retry-After, got nil")
+	}
+	if attempts.Load() != 1 {
+		t.Errorf("expected 1 attempt for long HTTP-date Retry-After, got %d", attempts.Load())
+	}
+	var respErr *cloudflare.ResponseError
+	if !errors.As(err, &respErr) || respErr.RetryAfter <= 30*time.Second {
+		t.Fatalf("expected RetryAfter > 30s parsed from HTTP-date, got %+v", respErr)
+	}
+}
+
+func TestFindItemByIP_PaginatesAcrossPages(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"id-sub","ip":"192.0.2.10"}],"result_info":{"cursors":{"after":"page2"}}}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		if r.URL.Query().Get("cursor") != "page2" {
+			t.Errorf("expected cursor=page2 on second page, got %q", r.URL.Query().Get("cursor"))
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"success":true,"result":[{"id":"id-exact","ip":"192.0.2.1"}],"result_info":{"cursors":{"after":""}}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-search-page", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	item, found, err := client.FindItemByIP(context.Background(), "acc1", "list1", "192.0.2.1")
+	if err != nil {
+		t.Fatalf("FindItemByIP() unexpected error: %v", err)
+	}
+	if !found || item.ID != "id-exact" {
+		t.Fatalf("expected id-exact found on page 2, got found=%v item=%+v", found, item)
 	}
 }

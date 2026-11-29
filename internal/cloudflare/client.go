@@ -22,10 +22,17 @@ const (
 	defaultBaseURL          = "https://api.cloudflare.com/client/v4/"
 	defaultBatchSize        = 1000
 	defaultListPageSize     = 500
+	defaultSearchPageSize   = 100
+	maxSearchPages          = 10
 	defaultTimeout          = 30 * time.Second
 	defaultBulkOpPollPeriod = 500 * time.Millisecond
 	defaultBulkOpMaxWait    = 2 * time.Minute
 	maxResponseBodyBytes    = 16 * 1024 * 1024
+	defaultUserAgent        = "cf-ip-list-sync"
+
+	// ErrorCodeRateLimitExceeded is the Cloudflare Lists API error code returned
+	// when an account-wide CrowdSec integration write rate limit is enforced.
+	ErrorCodeRateLimitExceeded = 10040
 )
 
 // ErrListNotFound indicates that the configured Cloudflare list ID does not exist.
@@ -124,10 +131,24 @@ func (e *ResponseError) Error() string {
 	return fmt.Sprintf("cloudflare api status %d: %s", e.StatusCode, e.Message)
 }
 
-// IsRetryable returns true when the error represents an asynchronous lock (429) or transient 5xx server error.
-// Long rate-limit windows (Retry-After > 30s) are not retried immediately so the caller can back off.
+// HasErrorCode reports whether the API error envelope contains the given Cloudflare error code.
+func (e *ResponseError) HasErrorCode(code int) bool {
+	for _, apiErr := range e.Errors {
+		if apiErr.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRetryable returns true when the error represents a short-lived asynchronous lock (429) or transient 5xx server error.
+// Account-wide rate-limit locks (code 10040) and long rate-limit windows (Retry-After > 30s) are not retried
+// immediately so the caller can arm cooldown backoff instead.
 func (e *ResponseError) IsRetryable() bool {
 	if e.StatusCode == http.StatusTooManyRequests {
+		if e.HasErrorCode(ErrorCodeRateLimitExceeded) {
+			return false
+		}
 		return e.RetryAfter <= 30*time.Second
 	}
 	return e.StatusCode >= 500
@@ -203,23 +224,48 @@ func (c *Client) AddItems(ctx context.Context, accountID, listID string, items [
 // FindItemByIP searches for an existing item in the list matching the given IP, returning its UUID if found.
 func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string) (ListItem, bool, error) {
 	escapedIP := url.QueryEscape(ip)
-	path := fmt.Sprintf("accounts/%s/rules/lists/%s/items?search=%s&per_page=100", accountID, listID, escapedIP)
-
-	var respEnvelope APIResponse[[]ListItem]
-	err := c.doWithRetry(ctx, http.MethodGet, path, nil, &respEnvelope)
-	if err != nil {
-		return ListItem{}, false, fmt.Errorf("search item by ip %q: %w", ip, err)
-	}
-
 	normTarget := strings.TrimSuffix(strings.TrimSpace(ip), "/32")
-	for _, item := range respEnvelope.Result {
-		normItem := strings.TrimSuffix(strings.TrimSpace(item.IP), "/32")
-		if strings.EqualFold(normItem, normTarget) {
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+
+	for range maxSearchPages {
+		path := fmt.Sprintf("accounts/%s/rules/lists/%s/items?search=%s&per_page=%d", accountID, listID, escapedIP, defaultSearchPageSize)
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+
+		var respEnvelope APIResponse[[]ListItem]
+		if err := c.doWithRetry(ctx, http.MethodGet, path, nil, &respEnvelope); err != nil {
+			return ListItem{}, false, fmt.Errorf("search item by ip %q: %w", ip, err)
+		}
+
+		if item, ok := matchListItemByIP(respEnvelope.Result, normTarget); ok {
 			return item, true, nil
 		}
+
+		if respEnvelope.ResultInfo == nil || respEnvelope.ResultInfo.Cursors.After == "" || len(respEnvelope.Result) == 0 {
+			break
+		}
+
+		next := respEnvelope.ResultInfo.Cursors.After
+		if _, seen := seenCursors[next]; seen {
+			break
+		}
+		seenCursors[next] = struct{}{}
+		cursor = next
 	}
 
 	return ListItem{}, false, nil
+}
+
+func matchListItemByIP(items []ListItem, normTarget string) (ListItem, bool) {
+	for _, item := range items {
+		normItem := strings.TrimSuffix(strings.TrimSpace(item.IP), "/32")
+		if strings.EqualFold(normItem, normTarget) {
+			return item, true
+		}
+	}
+	return ListItem{}, false
 }
 
 // ListItems retrieves all items currently stored in the specified Cloudflare list using cursor pagination.
@@ -387,7 +433,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, body []by
 
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "crowdsec-cloudflare-list-bouncer")
+		req.Header.Set("User-Agent", defaultUserAgent)
 
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
@@ -438,11 +484,22 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, body []by
 }
 
 func parseRetryAfter(val string) time.Duration {
-	secs, err := strconv.Atoi(strings.TrimSpace(val))
-	if err != nil || secs <= 0 {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
 		return 0
 	}
-	return time.Duration(secs) * time.Second
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if retryAt, err := http.ParseTime(trimmed); err == nil {
+		if wait := time.Until(retryAt); wait > 0 {
+			return wait
+		}
+	}
+	return 0
 }
 
 func deduplicateStrings(items []string) []string {

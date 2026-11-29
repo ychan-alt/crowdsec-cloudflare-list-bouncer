@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"runtime/debug"
 	"slices"
@@ -19,7 +20,15 @@ import (
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/netutil"
 )
 
-const bulkLookupThreshold = 10
+const (
+	bulkLookupThreshold   = 10
+	baseSyncErrorBackoff  = 30 * time.Second
+	maxSyncErrorBackoff   = 15 * time.Minute
+	baseRateLimitBackoff  = 1 * time.Minute
+	maxRateLimitBackoff   = 1 * time.Hour
+	crowdsecRateLimitBase = 1 * time.Hour
+	crowdsecRateLimitMax  = 24 * time.Hour
+)
 
 // CrowdSecStreamer abstracts decision streaming operations for testing and decoupling.
 type CrowdSecStreamer interface {
@@ -55,13 +64,14 @@ type deletionItem struct {
 }
 
 type targetRunner struct {
-	cfClient       CloudflareListManager
-	logger         *slog.Logger
-	cfCache        map[string]string
-	cooldownUntil  time.Time
-	cfg            config.TargetConfig
-	needsReconcile bool
-	cacheSynced    bool
+	cfClient            CloudflareListManager
+	logger              *slog.Logger
+	cfCache             map[string]string
+	cooldownUntil       time.Time
+	cfg                 config.TargetConfig
+	consecutiveFailures int
+	needsReconcile      bool
+	cacheSynced         bool
 }
 
 type compactDecision struct {
@@ -104,6 +114,8 @@ type Bouncer struct {
 	strings           *stringPool
 	activeByID        map[int64]compactDecision
 	activeByKey       map[string]compactDecision
+	accountCooldowns  map[string]time.Time
+	accountFailures   map[string]int
 	priorityOrigins   []string
 	priorityDecisions []compactDecision
 	targets           []targetRunner
@@ -124,30 +136,23 @@ func New(cfg *config.MainConfig, csClient CrowdSecStreamer, cfClientFactory func
 	}
 
 	return &Bouncer{
-		cfg:             *cfg,
-		csClient:        csClient,
-		strings:         newStringPool(),
-		activeByID:      make(map[int64]compactDecision),
-		activeByKey:     make(map[string]compactDecision),
-		priorityOrigins: collectPriorityOrigins(cfg.Targets),
-		targets:         runners,
-		logger:          logger,
+		cfg:              *cfg,
+		csClient:         csClient,
+		strings:          newStringPool(),
+		activeByID:       make(map[int64]compactDecision),
+		activeByKey:      make(map[string]compactDecision),
+		accountCooldowns: make(map[string]time.Time),
+		accountFailures:  make(map[string]int),
+		priorityOrigins:  collectPriorityOrigins(cfg.Targets),
+		targets:          runners,
+		logger:           logger,
 	}
 }
 
 func collectPriorityOrigins(targets []config.TargetConfig) []string {
 	originSet := make(map[string]struct{})
 	for i := range targets {
-		t := &targets[i]
-		if !t.HasWildcardOrigin {
-			continue
-		}
-		for origin, prio := range t.OriginPriority {
-			if origin == "" || prio >= t.WildcardPriority {
-				continue
-			}
-			originSet[origin] = struct{}{}
-		}
+		collectTargetPriorityOrigins(&targets[i], originSet)
 	}
 	if len(originSet) == 0 {
 		return nil
@@ -160,6 +165,38 @@ func collectPriorityOrigins(targets []config.TargetConfig) []string {
 	return origins
 }
 
+func collectTargetPriorityOrigins(t *config.TargetConfig, originSet map[string]struct{}) {
+	cutoff, ok := priorityOriginCutoff(t)
+	if !ok {
+		return
+	}
+	for origin, prio := range t.OriginPriority {
+		if origin == "" || prio >= cutoff {
+			continue
+		}
+		originSet[origin] = struct{}{}
+	}
+}
+
+func priorityOriginCutoff(t *config.TargetConfig) (int, bool) {
+	if t.HasWildcardOrigin {
+		return t.WildcardPriority, true
+	}
+	if t.MaxListItems <= 0 || len(t.OriginPriority) < 2 {
+		return 0, false
+	}
+	maxPrio := -1
+	for _, prio := range t.OriginPriority {
+		if prio > maxPrio {
+			maxPrio = prio
+		}
+	}
+	if maxPrio <= 0 {
+		return 0, false
+	}
+	return maxPrio, true
+}
+
 // Run executes the continuous synchronization loop until the context is canceled.
 func (b *Bouncer) Run(ctx context.Context) error {
 	b.logger.Info("starting crowdsec to cloudflare synchronization daemon",
@@ -168,9 +205,6 @@ func (b *Bouncer) Run(ctx context.Context) error {
 	)
 
 	startup := true
-	ticker := time.NewTicker(b.cfg.PollInterval)
-	defer ticker.Stop()
-
 	for {
 		if err := b.SyncTick(ctx, startup); err != nil {
 			b.logger.Error("synchronization tick failed", "error", err)
@@ -182,7 +216,16 @@ func (b *Bouncer) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			b.logger.Info("shutting down synchronization daemon")
 			return nil
-		case <-ticker.C:
+		default:
+		}
+
+		timer := time.NewTimer(b.cfg.PollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			b.logger.Info("shutting down synchronization daemon")
+			return nil
+		case <-timer.C:
 		}
 	}
 }
@@ -215,15 +258,17 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 
 	b.applyStreamDelta(streamResp)
 
+	now := time.Now()
 	for i := range b.targets {
 		runner := &b.targets[i]
-		if !runner.cooldownUntil.IsZero() && time.Now().Before(runner.cooldownUntil) {
+		if b.isTargetInCooldown(runner, now) {
+			runner.needsReconcile = true
 			continue
 		}
 		if syncErr := b.syncTarget(ctx, runner, streamResp.Deleted); syncErr != nil {
-			handleSyncTargetError(runner, syncErr)
+			b.handleSyncTargetError(runner, syncErr, now)
 		} else {
-			runner.cooldownUntil = time.Time{}
+			b.clearTargetCooldown(runner)
 		}
 	}
 
@@ -234,15 +279,82 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 	return nil
 }
 
-func handleSyncTargetError(runner *targetRunner, syncErr error) {
-	var cfErr *cloudflare.ResponseError
-	if errors.As(syncErr, &cfErr) && cfErr.StatusCode == 429 && cfErr.RetryAfter > 0 {
-		runner.cooldownUntil = time.Now().Add(cfErr.RetryAfter)
-		runner.logger.Warn("cloudflare rate limited, pausing target sync", "retry_after", cfErr.RetryAfter)
-	} else {
-		runner.logger.Error("failed applying batch updates", "error", syncErr)
+func (b *Bouncer) isTargetInCooldown(runner *targetRunner, now time.Time) bool {
+	if !runner.cooldownUntil.IsZero() && now.Before(runner.cooldownUntil) {
+		return true
 	}
+	if until, ok := b.accountCooldowns[runner.cfg.CFAccountID]; ok && now.Before(until) {
+		return true
+	}
+	return false
+}
+
+func (b *Bouncer) clearTargetCooldown(runner *targetRunner) {
+	runner.cooldownUntil = time.Time{}
+	runner.consecutiveFailures = 0
+	delete(b.accountCooldowns, runner.cfg.CFAccountID)
+	delete(b.accountFailures, runner.cfg.CFAccountID)
+}
+
+func (b *Bouncer) handleSyncTargetError(runner *targetRunner, syncErr error, now time.Time) {
+	runner.consecutiveFailures++
 	runner.needsReconcile = true
+
+	var cfErr *cloudflare.ResponseError
+	if errors.As(syncErr, &cfErr) && cfErr.StatusCode == http.StatusTooManyRequests {
+		b.handleRateLimitError(runner, cfErr, syncErr, now)
+		return
+	}
+
+	backoff := exponentialBackoff(baseSyncErrorBackoff, maxSyncErrorBackoff, runner.consecutiveFailures)
+	runner.cooldownUntil = now.Add(backoff)
+	runner.logger.Error("failed applying batch updates",
+		"backoff", backoff,
+		"consecutive_failures", runner.consecutiveFailures,
+		"error", syncErr,
+	)
+}
+
+func (b *Bouncer) handleRateLimitError(runner *targetRunner, cfErr *cloudflare.ResponseError, syncErr error, now time.Time) {
+	if cfErr.HasErrorCode(cloudflare.ErrorCodeRateLimitExceeded) {
+		accID := runner.cfg.CFAccountID
+		b.accountFailures[accID]++
+		backoff := max(cfErr.RetryAfter, exponentialBackoff(crowdsecRateLimitBase, crowdsecRateLimitMax, b.accountFailures[accID]))
+		until := now.Add(backoff)
+		b.accountCooldowns[accID] = until
+		runner.cooldownUntil = until
+		runner.logger.Warn("cloudflare crowdsec rate limit (10040), pausing account sync",
+			"account_id", accID,
+			"backoff", backoff,
+			"error", syncErr,
+		)
+		return
+	}
+
+	backoff := cfErr.RetryAfter
+	if backoff <= 0 {
+		backoff = exponentialBackoff(baseRateLimitBackoff, maxRateLimitBackoff, runner.consecutiveFailures)
+	}
+	runner.cooldownUntil = now.Add(backoff)
+	runner.logger.Warn("cloudflare rate limited, pausing target sync",
+		"retry_after", backoff,
+		"consecutive_failures", runner.consecutiveFailures,
+		"error", syncErr,
+	)
+}
+
+func exponentialBackoff(base, maxDelay time.Duration, failures int) time.Duration {
+	if failures <= 1 {
+		return min(base, maxDelay)
+	}
+	delay := base
+	for range failures - 1 {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return min(delay, maxDelay)
 }
 
 func (b *Bouncer) refreshPriorityDecisions(ctx context.Context) bool {
@@ -367,9 +479,12 @@ func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicit
 		)
 	}
 
+	lookupFailed := false
 	if len(deletions) > 0 {
-		if err := b.applyDeletions(ctx, runner, deletions, reconciling); err != nil {
-			return err
+		var delErr error
+		lookupFailed, delErr = b.applyDeletions(ctx, runner, deletions, reconciling)
+		if delErr != nil {
+			return delErr
 		}
 	}
 
@@ -379,7 +494,7 @@ func (b *Bouncer) syncTarget(ctx context.Context, runner *targetRunner, explicit
 		}
 	}
 
-	runner.needsReconcile = false
+	runner.needsReconcile = lookupFailed
 	return nil
 }
 
@@ -602,13 +717,13 @@ func (b *Bouncer) applyAdditions(ctx context.Context, runner *targetRunner, addi
 	return nil
 }
 
-func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, deletions []deletionItem, cacheFresh bool) error {
-	resolved, err := b.resolveDeletionIDs(ctx, runner, deletions, cacheFresh)
+func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, deletions []deletionItem, cacheFresh bool) (bool, error) {
+	resolved, lookupFailed, err := b.resolveDeletionIDs(ctx, runner, deletions, cacheFresh)
 	if err != nil {
-		return err
+		return lookupFailed, err
 	}
 	if len(resolved) == 0 {
-		return nil
+		return lookupFailed, nil
 	}
 
 	itemIDs := make([]string, len(resolved))
@@ -617,7 +732,7 @@ func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, dele
 	}
 
 	if err := runner.cfClient.DeleteItems(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID, itemIDs); err != nil {
-		return fmt.Errorf("delete items from target %s: %w", runner.cfg.Name, err)
+		return lookupFailed, fmt.Errorf("delete items from target %s: %w", runner.cfg.Name, err)
 	}
 
 	for _, del := range resolved {
@@ -628,48 +743,58 @@ func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, dele
 			"reason", del.Scenario,
 		)
 	}
-	return nil
+	return lookupFailed, nil
 }
 
-func (b *Bouncer) resolveDeletionIDs(ctx context.Context, runner *targetRunner, deletions []deletionItem, cacheFresh bool) ([]deletionItem, error) {
+func countUnknownDeletionIDs(deletions []deletionItem) int {
 	unknownCount := 0
 	for _, del := range deletions {
 		if del.ID == "" {
 			unknownCount++
 		}
 	}
+	return unknownCount
+}
 
-	if !cacheFresh && unknownCount > bulkLookupThreshold {
+func (b *Bouncer) resolveDeletionIDs(ctx context.Context, runner *targetRunner, deletions []deletionItem, cacheFresh bool) ([]deletionItem, bool, error) {
+	if !cacheFresh && countUnknownDeletionIDs(deletions) > bulkLookupThreshold {
 		if err := b.refreshCacheFromCloudflare(ctx, runner); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		cacheFresh = true
 	}
 
+	lookupFailed := false
 	resolved := make([]deletionItem, 0, len(deletions))
 	for _, del := range deletions {
 		if del.ID == "" {
-			if cachedID := runner.cfCache[del.IP]; cachedID != "" {
-				del.ID = cachedID
-			}
+			del.ID = runner.cfCache[del.IP]
 		}
-		if del.ID == "" {
-			if cacheFresh {
-				continue
-			}
-			item, found, err := runner.cfClient.FindItemByIP(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID, del.IP)
-			if err != nil {
-				runner.logger.Warn("failed searching item by IP for deletion", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario, "error", err)
-				continue
-			}
-			if !found {
-				delete(runner.cfCache, del.IP)
-				runner.logger.Debug("item not found in cloudflare list, already removed", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario)
-				continue
-			}
-			del.ID = item.ID
+		if del.ID != "" {
+			resolved = append(resolved, del)
+			continue
 		}
+		if cacheFresh {
+			continue
+		}
+
+		item, found, err := runner.cfClient.FindItemByIP(ctx, runner.cfg.CFAccountID, runner.cfg.CFListID, del.IP)
+		if err != nil {
+			var cfErr *cloudflare.ResponseError
+			if errors.As(err, &cfErr) && cfErr.StatusCode == http.StatusTooManyRequests {
+				return nil, true, fmt.Errorf("find item %s for deletion: %w", del.IP, err)
+			}
+			runner.logger.Warn("failed searching item by IP for deletion", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario, "error", err)
+			lookupFailed = true
+			continue
+		}
+		if !found {
+			delete(runner.cfCache, del.IP)
+			runner.logger.Debug("item not found in cloudflare list, already removed", "ip", del.IP, "origin", del.Origin, "reason", del.Scenario)
+			continue
+		}
+		del.ID = item.ID
 		resolved = append(resolved, del)
 	}
-	return resolved, nil
+	return resolved, lookupFailed, nil
 }

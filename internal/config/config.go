@@ -174,6 +174,9 @@ func applyMainScalar(cfg *MainConfig, key, val string) error {
 		if parseErr != nil {
 			return fmt.Errorf("%w: invalid poll_interval %q: %w", ErrInvalidValue, expanded, parseErr)
 		}
+		if dur <= 0 {
+			return fmt.Errorf("%w: poll_interval must be positive, got %q", ErrInvalidValue, expanded)
+		}
 		cfg.PollInterval = dur
 	case "log_level":
 		lvl, lvlErr := parseLogLevel(expanded)
@@ -325,14 +328,9 @@ func applyTargetList(target *TargetConfig, key string, list []string) error {
 }
 
 func applyMainEnvOverrides(cfg *MainConfig) {
-	if val, exists, err := getEnvOrSecretFile("CS_LAPI_URL"); err == nil && exists && val != "" {
-		cfg.APIURL = ensureTrailingSlash(val)
-	}
-	if val, exists, err := getEnvOrSecretFile("CS_LAPI_KEY"); err == nil && exists && val != "" {
-		cfg.APIKey = val
-	}
+	applyMainSecretEnvOverrides(cfg)
 	if val := os.Getenv("POLL_INTERVAL"); val != "" {
-		if dur, err := time.ParseDuration(val); err == nil {
+		if dur, err := time.ParseDuration(val); err == nil && dur > 0 {
 			cfg.PollInterval = dur
 		}
 	}
@@ -351,6 +349,15 @@ func applyMainEnvOverrides(cfg *MainConfig) {
 		if bytesVal, err := parseMaxResponseBodyMB(val); err == nil {
 			cfg.MaxResponseBodyBytes = bytesVal
 		}
+	}
+}
+
+func applyMainSecretEnvOverrides(cfg *MainConfig) {
+	if val, exists, err := getEnvOrSecretFile("CS_LAPI_URL"); err == nil && exists && val != "" {
+		cfg.APIURL = ensureTrailingSlash(val)
+	}
+	if val, exists, err := getEnvOrSecretFile("CS_LAPI_KEY"); err == nil && exists && val != "" {
+		cfg.APIKey = val
 	}
 }
 

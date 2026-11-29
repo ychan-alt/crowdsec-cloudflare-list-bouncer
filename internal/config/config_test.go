@@ -117,6 +117,20 @@ poll_interval: invalid_duration
 			wantErr: true,
 		},
 		{
+			name: "zero poll interval rejected",
+			mainContent: `
+poll_interval: 0s
+`,
+			wantErr: true,
+		},
+		{
+			name: "negative poll interval rejected",
+			mainContent: `
+poll_interval: -5s
+`,
+			wantErr: true,
+		},
+		{
 			name: "invalid log level",
 			mainContent: `
 log_level: verbose_unsupported

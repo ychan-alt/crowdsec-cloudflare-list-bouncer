@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"testing"
 	"time"
 
@@ -43,10 +44,13 @@ type mockCFManager struct {
 	listItems    []cloudflare.ListItem
 	addedItems   []cloudflare.ItemPayload
 	deletedItems []string
+	listCalls    int
+	addCalls     int
 	notFound     bool
 }
 
 func (m *mockCFManager) AddItems(_ context.Context, _, _ string, items []cloudflare.ItemPayload) error {
+	m.addCalls++
 	if m.addErr != nil {
 		return m.addErr
 	}
@@ -71,6 +75,7 @@ func (m *mockCFManager) FindItemByIP(_ context.Context, _, _, ip string) (cloudf
 }
 
 func (m *mockCFManager) ListItems(_ context.Context, _, _ string) ([]cloudflare.ListItem, error) {
+	m.listCalls++
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
@@ -477,8 +482,11 @@ func TestRun_Scenarios(t *testing.T) {
 }
 
 const (
-	testLocalIP10 = "192.0.2.10"
-	testOverlapIP = "198.51.100.5"
+	testLocalIP10       = "192.0.2.10"
+	testOverlapIP       = "198.51.100.5"
+	testPromotedIP      = "103.190.0.126"
+	testBlocklistCIDR   = "203.0.0.0/16"
+	testScenarioFirehol = "firehol"
 )
 
 func TestSyncTick_ReconcileStaleItems(t *testing.T) {
@@ -727,14 +735,14 @@ func TestSyncTick_PriorityOriginOverlayPromotesDuplicateAndCoveringCIDR(t *testi
 	mockCS := &mockCSStreamerWithList{
 		resp: crowdsec.StreamResponse{
 			New: []crowdsec.Decision{
-				{ID: 1, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: testScopeRange, Value: "198.18.0.0/16", Scenario: "firehol"},
-				{ID: 2, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: testScopeRange, Value: "198.51.100.0/24", Scenario: "firehol"},
-				{ID: 3, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: "103.190.0.126", Scenario: testScenarioIPsum},
+				{ID: 1, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: testScopeRange, Value: testBlocklistCIDR, Scenario: testScenarioFirehol},
+				{ID: 2, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: testScopeRange, Value: "198.51.100.0/24", Scenario: testScenarioFirehol},
+				{ID: 3, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: testPromotedIP, Scenario: testScenarioIPsum},
 			},
 		},
 		listDecisions: []crowdsec.Decision{
 			// Exact same IP as blocklist-import /32 -> must be promoted to Priority 0.
-			{ID: 100, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "103.190.0.126", Scenario: testScenarioHTTP403},
+			{ID: 100, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testPromotedIP, Scenario: testScenarioHTTP403},
 			// Single IP covered by blocklist-import 198.51.100.0/24 -> /24 must be promoted to Priority 0!
 			{ID: 101, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.42", Scenario: testScenarioHTTP403},
 		},
@@ -755,12 +763,12 @@ func TestSyncTick_PriorityOriginOverlayPromotesDuplicateAndCoveringCIDR(t *testi
 		mockCF.addedItems[0].IP: true,
 		mockCF.addedItems[1].IP: true,
 	}
-	if !gotIPs["103.190.0.126"] || !gotIPs["198.51.100.0/24"] {
-		t.Fatalf("expected 103.190.0.126 and promoted 198.51.100.0/24, got %+v", mockCF.addedItems)
+	if !gotIPs[testPromotedIP] || !gotIPs["198.51.100.0/24"] {
+		t.Fatalf("expected %s and promoted 198.51.100.0/24, got %+v", testPromotedIP, mockCF.addedItems)
 	}
 
 	// Local ban on 103.190.0.126 expires while stream returns empty (blocklist still active).
-	// Priority overlay change must trigger sync, evict 103.190.0.126, and backfill 198.18.0.0/16.
+	// Priority overlay change must trigger sync, evict 103.190.0.126, and backfill 203.0.0.0/16.
 	mockCF.addedItems = nil
 	mockCS.resp = crowdsec.StreamResponse{}
 	mockCS.listDecisions = []crowdsec.Decision{
@@ -772,8 +780,8 @@ func TestSyncTick_PriorityOriginOverlayPromotesDuplicateAndCoveringCIDR(t *testi
 	if len(mockCF.deletedItems) != 1 {
 		t.Fatalf("expected 1 deletion after local ban expiry, got %d", len(mockCF.deletedItems))
 	}
-	if len(mockCF.addedItems) != 1 || mockCF.addedItems[0].IP != "198.18.0.0/16" {
-		t.Fatalf("expected 198.18.0.0/16 backfill, got %+v", mockCF.addedItems)
+	if len(mockCF.addedItems) != 1 || mockCF.addedItems[0].IP != testBlocklistCIDR {
+		t.Fatalf("expected %s backfill, got %+v", testBlocklistCIDR, mockCF.addedItems)
 	}
 }
 
@@ -824,5 +832,242 @@ func TestSyncTick_SteadyStateSkipsExplicitDeletedWhenCacheSynced(t *testing.T) {
 	}
 	if len(mockCF.deletedItems) != 0 {
 		t.Errorf("expected 0 deletions for capped IP absent from cfCache, got %v", mockCF.deletedItems)
+	}
+}
+
+func TestSyncTick_RateLimit10040AccountCooldown(t *testing.T) {
+	t.Parallel()
+
+	targetShared1 := config.TargetConfig{
+		Name:                    "shared-1",
+		CFApiToken:              "tok-s1",
+		CFAccountID:             "acc-shared",
+		CFListID:                "list-s1",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	targetShared2 := config.TargetConfig{
+		Name:                    "shared-2",
+		CFApiToken:              "tok-s2",
+		CFAccountID:             "acc-shared",
+		CFListID:                "list-s2",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	targetOther := config.TargetConfig{
+		Name:                    "other-acc",
+		CFApiToken:              "tok-other",
+		CFAccountID:             "acc-other",
+		CFListID:                "list-other",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+
+	mainCfg := config.MainConfig{
+		Targets:      []config.TargetConfig{targetShared1, targetShared2, targetOther},
+		PollInterval: 10 * time.Millisecond,
+	}
+
+	mockCS := &mockCSStreamer{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testLocalIP10, Scenario: testScenarioSSHBF},
+			},
+		},
+	}
+	mockCF1 := &mockCFManager{
+		addErr: &cloudflare.ResponseError{
+			StatusCode: http.StatusTooManyRequests,
+			Errors:     []cloudflare.APIError{{Code: cloudflare.ErrorCodeRateLimitExceeded, Message: "you have been ratelimited"}},
+		},
+	}
+	mockCF2 := &mockCFManager{}
+	mockCF3 := &mockCFManager{}
+
+	factory := func(token string) bouncer.CloudflareListManager {
+		switch token {
+		case "tok-s1":
+			return mockCF1
+		case "tok-s2":
+			return mockCF2
+		default:
+			return mockCF3
+		}
+	}
+
+	b := bouncer.New(&mainCfg, mockCS, factory, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("tick 1 error = %v", err)
+	}
+	if mockCF1.addCalls != 1 {
+		t.Errorf("target1 addCalls = %d, want 1", mockCF1.addCalls)
+	}
+	if mockCF2.listCalls != 0 || mockCF2.addCalls != 0 {
+		t.Errorf("sibling target2 on same account should be skipped after 10040, got listCalls=%d addCalls=%d", mockCF2.listCalls, mockCF2.addCalls)
+	}
+	if mockCF3.addCalls != 1 {
+		t.Errorf("independent target3 on different account should still sync, got addCalls=%d", mockCF3.addCalls)
+	}
+
+	// Next tick must keep both shared-account targets paused.
+	mockCS.resp = crowdsec.StreamResponse{}
+	if err := b.SyncTick(context.Background(), false); err != nil {
+		t.Fatalf("tick 2 error = %v", err)
+	}
+	if mockCF1.listCalls != 1 || mockCF1.addCalls != 1 {
+		t.Errorf("target1 should remain in cooldown on tick 2, got listCalls=%d addCalls=%d", mockCF1.listCalls, mockCF1.addCalls)
+	}
+	if mockCF2.listCalls != 0 || mockCF2.addCalls != 0 {
+		t.Errorf("target2 should remain in account cooldown on tick 2, got listCalls=%d addCalls=%d", mockCF2.listCalls, mockCF2.addCalls)
+	}
+}
+
+func TestSyncTick_Headerless429AndPersistentErrorBackoff(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		addErr error
+		name   string
+	}{
+		{
+			name:   "headerless 429 arms cooldown backoff",
+			addErr: &cloudflare.ResponseError{StatusCode: http.StatusTooManyRequests, Message: "rate limited"},
+		},
+		{
+			name:   "persistent 400 capacity error arms cooldown backoff",
+			addErr: &cloudflare.ResponseError{StatusCode: http.StatusBadRequest, Message: "list capacity exceeded"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			target := config.TargetConfig{
+				Name:                    "target-backoff",
+				CFApiToken:              "tok-bo",
+				CFAccountID:             "acc-bo",
+				CFListID:                "list-bo",
+				CFCommentPrefix:         "cs",
+				AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+				AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+			}
+			mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+			mockCS := &mockCSStreamer{
+				resp: crowdsec.StreamResponse{
+					New: []crowdsec.Decision{
+						{ID: 1, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testLocalIP10, Scenario: testScenarioSSHBF},
+					},
+				},
+			}
+			mockCF := &mockCFManager{addErr: tc.addErr}
+			b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+			if err := b.SyncTick(context.Background(), true); err != nil {
+				t.Fatalf("tick 1 error = %v", err)
+			}
+			mockCS.resp = crowdsec.StreamResponse{}
+			if err := b.SyncTick(context.Background(), false); err != nil {
+				t.Fatalf("tick 2 error = %v", err)
+			}
+			if mockCF.listCalls != 1 || mockCF.addCalls != 1 {
+				t.Errorf("expected target to pause after error, got listCalls=%d addCalls=%d", mockCF.listCalls, mockCF.addCalls)
+			}
+		})
+	}
+}
+
+func TestSyncTick_PriorityOriginOverlayWithoutWildcard(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-explicit-priority",
+		CFApiToken:              "tok-ep",
+		CFAccountID:             "acc-ep",
+		CFListID:                "list-ep",
+		CFCommentPrefix:         "cs",
+		MaxListItems:            1,
+		HasWildcardOrigin:       false,
+		AllowedOrigins:          []string{testOriginCrowdSec, testOriginBlocklistImport},
+		OriginPriority:          map[string]int{testOriginCrowdSec: 0, testOriginBlocklistImport: 1},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+	mockCS := &mockCSStreamerWithList{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: testScopeRange, Value: testBlocklistCIDR, Scenario: testScenarioFirehol},
+				{ID: 2, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: testPromotedIP, Scenario: testScenarioIPsum},
+			},
+		},
+		listDecisions: []crowdsec.Decision{
+			{ID: 100, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testPromotedIP, Scenario: testScenarioHTTP403},
+		},
+	}
+	mockCF := &mockCFManager{}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("SyncTick() error = %v", err)
+	}
+	if len(mockCS.lastOrigins) != 1 || mockCS.lastOrigins[0] != testOriginCrowdSec {
+		t.Fatalf("expected priority overlay for [crowdsec], got %v", mockCS.lastOrigins)
+	}
+	if len(mockCF.addedItems) != 1 || mockCF.addedItems[0].IP != testPromotedIP {
+		t.Fatalf("expected promoted local IP %s, got %+v", testPromotedIP, mockCF.addedItems)
+	}
+}
+
+func TestSyncTick_DropsPrivateIPDecisions(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-public-only",
+		CFApiToken:              "tok-pub",
+		CFAccountID:             "acc-pub",
+		CFListID:                "list-pub",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+	mockCS := &mockCSStreamer{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "10.0.0.5", Scenario: testScenarioSSHBF},
+				{ID: 2, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "192.168.1.10", Scenario: testScenarioSSHBF},
+				{ID: 3, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "172.16.0.1", Scenario: testScenarioSSHBF},
+				{ID: 4, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "100.64.1.1", Scenario: testScenarioSSHBF},
+				{ID: 5, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "127.0.0.1", Scenario: testScenarioSSHBF},
+				{ID: 6, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "fd00::1", Scenario: testScenarioSSHBF},
+				{ID: 7, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: "fe80::1", Scenario: testScenarioSSHBF},
+				{ID: 8, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: testScopeRange, Value: "192.168.0.0/16", Scenario: testScenarioSSHBF},
+				{ID: 9, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: testScopeRange, Value: "42.128.0.0/12", Scenario: "overlap-test"},
+				{ID: 10, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testLocalIP10, Scenario: testScenarioSSHBF},
+			},
+		},
+	}
+	mockCF := &mockCFManager{}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("SyncTick() error = %v", err)
+	}
+	if len(mockCF.addedItems) != 2 {
+		t.Fatalf("expected 2 public entries added, got %d: %+v", len(mockCF.addedItems), mockCF.addedItems)
+	}
+	gotIPs := map[string]bool{
+		mockCF.addedItems[0].IP: true,
+		mockCF.addedItems[1].IP: true,
+	}
+	if !gotIPs["42.128.0.0/12"] || !gotIPs[testLocalIP10] {
+		t.Errorf("expected 42.128.0.0/12 and %s, got %+v", testLocalIP10, mockCF.addedItems)
 	}
 }
