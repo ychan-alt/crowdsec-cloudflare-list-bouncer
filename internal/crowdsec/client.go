@@ -4,6 +4,7 @@ package crowdsec
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -47,6 +48,12 @@ type Decision struct {
 type StreamResponse struct {
 	New     []Decision `json:"new"`
 	Deleted []Decision `json:"deleted"`
+}
+
+// StreamStats summarizes decision counts decoded during a streaming poll.
+type StreamStats struct {
+	NewCount     int
+	DeletedCount int
 }
 
 // APIError represents an unexpected or non-success HTTP status code from LAPI.
@@ -182,6 +189,152 @@ func (c *Client) StreamDecisions(ctx context.Context, startup bool) (StreamRespo
 	}
 
 	return result, nil
+}
+
+// StreamDecisionsFunc streams active or delta decisions from the LAPI stream endpoint
+// token-by-token, invoking onNew and onDeleted as each Decision object is decoded so
+// large 100k+ responses never materialize a full []Decision slice in memory.
+func (c *Client) StreamDecisionsFunc(
+	ctx context.Context,
+	startup bool,
+	onNew func(Decision),
+	onDeleted func(Decision),
+) (StreamStats, error) {
+	u, parseErr := url.Parse(c.baseURL + "v1/decisions/stream")
+	if parseErr != nil {
+		return StreamStats{}, fmt.Errorf("parse stream url: %w", parseErr)
+	}
+
+	q := u.Query()
+	if startup {
+		q.Set("startup", "true")
+	}
+	if len(c.origins) > 0 {
+		q.Set("origins", strings.Join(c.origins, ","))
+	}
+	u.RawQuery = q.Encode()
+	endpoint := u.String()
+
+	var stats StreamStats
+	err := retry.Do(ctx, 5, 500*time.Millisecond, 10*time.Second, func(opCtx context.Context) (opErr error) {
+		req, reqErr := newRequestWithContext(opCtx, http.MethodGet, endpoint, http.NoBody)
+		if reqErr != nil {
+			return fmt.Errorf("create stream request: %w", reqErr)
+		}
+
+		req.Header.Set("X-Api-Key", c.apiKey)
+		req.Header.Set("User-Agent", c.userAgent)
+
+		resp, doErr := c.httpClient.Do(req)
+		if doErr != nil {
+			return fmt.Errorf("execute stream request: %w", doErr)
+		}
+		defer func() {
+			if closeErr := resp.Body.Close(); closeErr != nil && opErr == nil {
+				opErr = fmt.Errorf("close stream response body: %w", closeErr)
+			}
+		}()
+
+		if resp.StatusCode != http.StatusOK {
+			errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if readErr != nil {
+				return fmt.Errorf("read stream error body: %w", readErr)
+			}
+			return &APIError{
+				StatusCode: resp.StatusCode,
+				Message:    strings.TrimSpace(string(errBytes)),
+			}
+		}
+
+		decodedStats, decodeErr := decodeStreamResponse(io.LimitReader(resp.Body, c.maxResponseBodyBytes), onNew, onDeleted)
+		if decodeErr != nil {
+			return fmt.Errorf("decode stream response: %w", decodeErr)
+		}
+		stats = decodedStats
+		return nil
+	})
+
+	if err != nil {
+		return StreamStats{}, fmt.Errorf("stream decisions: %w", err)
+	}
+
+	return stats, nil
+}
+
+func decodeStreamResponse(r io.Reader, onNew, onDeleted func(Decision)) (StreamStats, error) {
+	dec := jsontext.NewDecoder(r)
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return StreamStats{}, fmt.Errorf("read root object start: %w", err)
+	}
+	if tok.Kind() != '{' {
+		return StreamStats{}, fmt.Errorf("expected JSON object, got %q", tok.Kind())
+	}
+
+	var stats StreamStats
+	for dec.PeekKind() != '}' {
+		keyTok, keyErr := dec.ReadToken()
+		if keyErr != nil {
+			return stats, fmt.Errorf("read object key: %w", keyErr)
+		}
+		switch keyTok.String() {
+		case "new":
+			n, arrErr := decodeDecisionArray(dec, onNew)
+			if arrErr != nil {
+				return stats, fmt.Errorf("decode new array: %w", arrErr)
+			}
+			stats.NewCount += n
+		case "deleted":
+			n, arrErr := decodeDecisionArray(dec, onDeleted)
+			if arrErr != nil {
+				return stats, fmt.Errorf("decode deleted array: %w", arrErr)
+			}
+			stats.DeletedCount += n
+		default:
+			if skipErr := dec.SkipValue(); skipErr != nil {
+				return stats, fmt.Errorf("skip unknown field %q: %w", keyTok.String(), skipErr)
+			}
+		}
+	}
+
+	if _, err := dec.ReadToken(); err != nil {
+		return stats, fmt.Errorf("read root object end: %w", err)
+	}
+	return stats, nil
+}
+
+func decodeDecisionArray(dec *jsontext.Decoder, cb func(Decision)) (int, error) {
+	if dec.PeekKind() == 'n' {
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, fmt.Errorf("read null array: %w", err)
+		}
+		return 0, nil
+	}
+
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return 0, fmt.Errorf("read array start: %w", err)
+	}
+	if tok.Kind() != '[' {
+		return 0, fmt.Errorf("expected JSON array, got %q", tok.Kind())
+	}
+
+	count := 0
+	for dec.PeekKind() != ']' {
+		var d Decision
+		if err := json.UnmarshalDecode(dec, &d); err != nil {
+			return count, fmt.Errorf("unmarshal decision item: %w", err)
+		}
+		count++
+		if cb != nil {
+			cb(d)
+		}
+	}
+
+	if _, err := dec.ReadToken(); err != nil {
+		return count, fmt.Errorf("read array end: %w", err)
+	}
+	return count, nil
 }
 
 // ListDecisions fetches active decisions from the non-stream /v1/decisions endpoint

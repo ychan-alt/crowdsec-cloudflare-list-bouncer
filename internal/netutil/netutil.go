@@ -49,6 +49,15 @@ type PrefixEntry struct {
 	Priority int
 }
 
+// CompactPrefixEntry associates a normalized IP/CIDR prefix with interned metadata IDs
+// for low-memory deduplication, in-place subnet merging, and priority-based list capping.
+type CompactPrefixEntry struct {
+	Prefix     netip.Prefix
+	OriginID   uint32
+	ScenarioID uint32
+	Priority   int32
+}
+
 // NormalizeIP validates an incoming CrowdSec decision scope and value,
 // converting single IPv6 addresses into standard /64 prefixes and canonicalizing CIDR representations.
 func NormalizeIP(scope, value string) (string, bool) {
@@ -89,40 +98,32 @@ func FormatPrefix(p netip.Prefix) string {
 
 // MergePrefixes deduplicates overlapping prefixes and aggregates adjacent sibling
 // subnets into parent CIDRs within Cloudflare's allowed prefix bounds (/8-/32 IPv4, /12-/64 IPv6).
+// It operates in-place on the input slice's backing array to minimize heap allocations.
 func MergePrefixes(entries []PrefixEntry) []PrefixEntry {
 	if len(entries) == 0 {
 		return nil
 	}
 
-	var v4, v6 []PrefixEntry
+	valid := entries[:0]
 	for _, e := range entries {
 		p := e.Prefix.Masked()
 		if !p.IsValid() {
 			continue
 		}
 		e.Prefix = p
-		if p.Addr().Is4() {
-			v4 = append(v4, e)
-		} else {
-			v6 = append(v6, e)
-		}
+		valid = append(valid, e)
 	}
-
-	mergedV4 := mergeFamily(v4, minIPv4PrefixBits)
-	mergedV6 := mergeFamily(v6, minIPv6PrefixBits)
-
-	out := make([]PrefixEntry, 0, len(mergedV4)+len(mergedV6))
-	out = append(out, mergedV4...)
-	out = append(out, mergedV6...)
-	return out
-}
-
-func mergeFamily(entries []PrefixEntry, minBits int) []PrefixEntry {
-	if len(entries) == 0 {
+	if len(valid) == 0 {
 		return nil
 	}
 
-	slices.SortFunc(entries, func(a, b PrefixEntry) int {
+	slices.SortFunc(valid, func(a, b PrefixEntry) int {
+		if a.Prefix.Addr().Is4() != b.Prefix.Addr().Is4() {
+			if a.Prefix.Addr().Is4() {
+				return -1
+			}
+			return 1
+		}
 		if cmp := a.Prefix.Addr().Compare(b.Prefix.Addr()); cmp != 0 {
 			return cmp
 		}
@@ -132,13 +133,26 @@ func mergeFamily(entries []PrefixEntry, minBits int) []PrefixEntry {
 		return a.Priority - b.Priority
 	})
 
-	filtered := deduplicateSubsumed(entries)
-	return aggregateSiblings(filtered, minBits)
+	splitIdx := len(valid)
+	for i := range valid {
+		if !valid[i].Prefix.Addr().Is4() {
+			splitIdx = i
+			break
+		}
+	}
+
+	v4 := aggregateSiblingsInPlace(deduplicateSubsumedInPlace(valid[:splitIdx]), minIPv4PrefixBits)
+	v6 := aggregateSiblingsInPlace(deduplicateSubsumedInPlace(valid[splitIdx:]), minIPv6PrefixBits)
+
+	n4 := len(v4)
+	copy(valid[n4:], v6)
+	return valid[:n4+len(v6)]
 }
 
-func deduplicateSubsumed(entries []PrefixEntry) []PrefixEntry {
-	filtered := make([]PrefixEntry, 0, len(entries))
-	for _, cur := range entries {
+func deduplicateSubsumedInPlace(entries []PrefixEntry) []PrefixEntry {
+	filtered := entries[:0]
+	for i := range entries {
+		cur := entries[i]
 		if len(filtered) > 0 {
 			last := &filtered[len(filtered)-1]
 			if last.Prefix.Bits() <= cur.Prefix.Bits() && last.Prefix.Overlaps(cur.Prefix) {
@@ -156,10 +170,109 @@ func deduplicateSubsumed(entries []PrefixEntry) []PrefixEntry {
 	return filtered
 }
 
-func aggregateSiblings(filtered []PrefixEntry, minBits int) []PrefixEntry {
-	merged := make([]PrefixEntry, 0, len(filtered))
-	for _, cur := range filtered {
-		merged = append(merged, cur)
+func aggregateSiblingsInPlace(filtered []PrefixEntry, minBits int) []PrefixEntry {
+	merged := filtered[:0]
+	for i := range filtered {
+		merged = append(merged, filtered[i])
+		for len(merged) >= 2 {
+			b := merged[len(merged)-1]
+			a := merged[len(merged)-2]
+			if a.Prefix.Bits() != b.Prefix.Bits() || a.Prefix.Bits() <= minBits {
+				break
+			}
+			parent := netip.PrefixFrom(a.Prefix.Addr(), a.Prefix.Bits()-1).Masked()
+			if parent.Addr() != a.Prefix.Addr() || !parent.Contains(b.Prefix.Addr()) {
+				break
+			}
+			winner := a
+			if b.Priority < a.Priority {
+				winner = b
+			}
+			winner.Prefix = parent
+			merged[len(merged)-2] = winner
+			merged = merged[:len(merged)-1]
+		}
+	}
+	return merged
+}
+
+// MergeCompactPrefixes deduplicates overlapping prefixes and aggregates adjacent sibling
+// subnets in-place on a CompactPrefixEntry slice without allocating per-entry strings.
+func MergeCompactPrefixes(entries []CompactPrefixEntry) []CompactPrefixEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	valid := entries[:0]
+	for i := range entries {
+		e := entries[i]
+		p := e.Prefix.Masked()
+		if !p.IsValid() {
+			continue
+		}
+		e.Prefix = p
+		valid = append(valid, e)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+
+	slices.SortFunc(valid, func(a, b CompactPrefixEntry) int {
+		if a.Prefix.Addr().Is4() != b.Prefix.Addr().Is4() {
+			if a.Prefix.Addr().Is4() {
+				return -1
+			}
+			return 1
+		}
+		if cmp := a.Prefix.Addr().Compare(b.Prefix.Addr()); cmp != 0 {
+			return cmp
+		}
+		if a.Prefix.Bits() != b.Prefix.Bits() {
+			return a.Prefix.Bits() - b.Prefix.Bits()
+		}
+		return int(a.Priority - b.Priority)
+	})
+
+	splitIdx := len(valid)
+	for i := range valid {
+		if !valid[i].Prefix.Addr().Is4() {
+			splitIdx = i
+			break
+		}
+	}
+
+	v4 := aggregateCompactSiblings(deduplicateCompactSubsumed(valid[:splitIdx]), minIPv4PrefixBits)
+	v6 := aggregateCompactSiblings(deduplicateCompactSubsumed(valid[splitIdx:]), minIPv6PrefixBits)
+
+	n4 := len(v4)
+	copy(valid[n4:], v6)
+	return valid[:n4+len(v6)]
+}
+
+func deduplicateCompactSubsumed(entries []CompactPrefixEntry) []CompactPrefixEntry {
+	filtered := entries[:0]
+	for i := range entries {
+		cur := entries[i]
+		if len(filtered) > 0 {
+			last := &filtered[len(filtered)-1]
+			if last.Prefix.Bits() <= cur.Prefix.Bits() && last.Prefix.Overlaps(cur.Prefix) {
+				if cur.Priority < last.Priority {
+					last.Priority = cur.Priority
+					last.OriginID = cur.OriginID
+					last.ScenarioID = cur.ScenarioID
+				}
+				continue
+			}
+		}
+		filtered = append(filtered, cur)
+	}
+	return filtered
+}
+
+func aggregateCompactSiblings(filtered []CompactPrefixEntry, minBits int) []CompactPrefixEntry {
+	merged := filtered[:0]
+	for i := range filtered {
+		merged = append(merged, filtered[i])
 		for len(merged) >= 2 {
 			b := merged[len(merged)-1]
 			a := merged[len(merged)-2]

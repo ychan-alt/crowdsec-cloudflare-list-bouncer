@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/netip"
 	"runtime/debug"
@@ -21,18 +22,25 @@ import (
 )
 
 const (
-	bulkLookupThreshold   = 10
-	baseSyncErrorBackoff  = 30 * time.Second
-	maxSyncErrorBackoff   = 15 * time.Minute
-	baseRateLimitBackoff  = 1 * time.Minute
-	maxRateLimitBackoff   = 1 * time.Hour
-	crowdsecRateLimitBase = 1 * time.Hour
-	crowdsecRateLimitMax  = 24 * time.Hour
+	bulkLookupThreshold        = 10
+	bulkDeleteCompactThreshold = 10_000
+	baseSyncErrorBackoff       = 30 * time.Second
+	maxSyncErrorBackoff        = 15 * time.Minute
+	baseRateLimitBackoff       = 1 * time.Minute
+	maxRateLimitBackoff        = 1 * time.Hour
+	crowdsecRateLimitBase      = 1 * time.Hour
+	crowdsecRateLimitMax       = 24 * time.Hour
 )
 
 // CrowdSecStreamer abstracts decision streaming operations for testing and decoupling.
 type CrowdSecStreamer interface {
 	StreamDecisions(ctx context.Context, startup bool) (crowdsec.StreamResponse, error)
+}
+
+// CrowdSecStreamConsumer optionally streams decisions token-by-token so large
+// 100k+ LAPI responses never materialize a full []crowdsec.Decision slice in RAM.
+type CrowdSecStreamConsumer interface {
+	StreamDecisionsFunc(ctx context.Context, startup bool, onNew, onDeleted func(crowdsec.Decision)) (crowdsec.StreamStats, error)
 }
 
 // CrowdSecDecisionLister optionally supplements StreamDecisions with origin-filtered
@@ -76,34 +84,34 @@ type targetRunner struct {
 
 type compactDecision struct {
 	prefix     netip.Prefix
-	originID   int
-	typeID     int
-	scenarioID int
+	originID   uint32
+	typeID     uint32
+	scenarioID uint32
 }
 
 type stringPool struct {
-	index map[string]int
+	index map[string]uint32
 	items []string
 }
 
 func newStringPool() *stringPool {
 	return &stringPool{
-		index: make(map[string]int),
+		index: make(map[string]uint32),
 		items: make([]string, 0, 32),
 	}
 }
 
-func (p *stringPool) intern(s string) int {
+func (p *stringPool) intern(s string) uint32 {
 	if id, ok := p.index[s]; ok {
 		return id
 	}
-	id := len(p.items)
+	id := uint32(len(p.items)) //nolint:gosec // interned string count is bounded by distinct origins/types/scenarios
 	p.index[s] = id
 	p.items = append(p.items, s)
 	return id
 }
 
-func (p *stringPool) get(id int) string {
+func (p *stringPool) get(id uint32) string {
 	return p.items[id]
 }
 
@@ -232,31 +240,16 @@ func (b *Bouncer) Run(ctx context.Context) error {
 
 // SyncTick performs a single stream poll and distributes additions and deletions to all targets.
 func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
-	streamResp, err := b.csClient.StreamDecisions(ctx, startup)
+	stats, explicitDeleted, err := b.ingestDecisionStream(ctx, startup)
 	if err != nil {
-		return fmt.Errorf("fetch decisions stream: %w", err)
-	}
-
-	if startup {
-		b.logger.Info("fetched initial crowdsec decisions",
-			"new", len(streamResp.New),
-			"deleted", len(streamResp.Deleted),
-		)
-		clear(b.activeByID)
-		clear(b.activeByKey)
-		b.priorityDecisions = nil
-		for i := range b.targets {
-			b.targets[i].needsReconcile = true
-		}
+		return err
 	}
 
 	priorityChanged := b.refreshPriorityDecisions(ctx)
 
-	if len(streamResp.New) == 0 && len(streamResp.Deleted) == 0 && !priorityChanged && !b.anyTargetNeedsReconcile() {
+	if stats.NewCount == 0 && stats.DeletedCount == 0 && !priorityChanged && !b.anyTargetNeedsReconcile() {
 		return nil
 	}
-
-	b.applyStreamDelta(streamResp)
 
 	now := time.Now()
 	for i := range b.targets {
@@ -265,18 +258,96 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 			runner.needsReconcile = true
 			continue
 		}
-		if syncErr := b.syncTarget(ctx, runner, streamResp.Deleted); syncErr != nil {
+		if syncErr := b.syncTarget(ctx, runner, explicitDeleted); syncErr != nil {
 			b.handleSyncTargetError(runner, syncErr, now)
 		} else {
 			b.clearTargetCooldown(runner)
 		}
 	}
 
-	if startup {
+	if stats.DeletedCount >= bulkDeleteCompactThreshold {
+		b.compactActiveMap()
+	}
+	if startup || stats.DeletedCount >= bulkDeleteCompactThreshold || stats.NewCount >= bulkDeleteCompactThreshold {
 		debug.FreeOSMemory()
 	}
 
 	return nil
+}
+
+func (b *Bouncer) ingestDecisionStream(ctx context.Context, startup bool) (crowdsec.StreamStats, []crowdsec.Decision, error) {
+	if consumer, ok := b.csClient.(CrowdSecStreamConsumer); ok {
+		if startup {
+			b.resetStartupState()
+		}
+		needExplicitDeleted := !startup && b.anyTargetNeedsExplicitDeleted()
+		var explicitDeleted []crowdsec.Decision
+		stats, err := consumer.StreamDecisionsFunc(
+			ctx,
+			startup,
+			func(d crowdsec.Decision) {
+				b.applyNewDecision(&d)
+			},
+			func(d crowdsec.Decision) {
+				b.applyDeletedDecision(&d)
+				if needExplicitDeleted {
+					explicitDeleted = append(explicitDeleted, d)
+				}
+			},
+		)
+		if err != nil {
+			return crowdsec.StreamStats{}, nil, fmt.Errorf("fetch decisions stream: %w", err)
+		}
+		if startup {
+			b.logger.Info("fetched initial crowdsec decisions",
+				"new", stats.NewCount,
+				"deleted", stats.DeletedCount,
+			)
+		}
+		return stats, explicitDeleted, nil
+	}
+
+	streamResp, err := b.csClient.StreamDecisions(ctx, startup)
+	if err != nil {
+		return crowdsec.StreamStats{}, nil, fmt.Errorf("fetch decisions stream: %w", err)
+	}
+	if startup {
+		b.logger.Info("fetched initial crowdsec decisions",
+			"new", len(streamResp.New),
+			"deleted", len(streamResp.Deleted),
+		)
+		b.resetStartupState()
+	}
+	b.applyStreamDelta(streamResp)
+	stats := crowdsec.StreamStats{
+		NewCount:     len(streamResp.New),
+		DeletedCount: len(streamResp.Deleted),
+	}
+	return stats, streamResp.Deleted, nil
+}
+
+func (b *Bouncer) resetStartupState() {
+	b.activeByID = make(map[int64]compactDecision)
+	clear(b.activeByKey)
+	b.priorityDecisions = nil
+	for i := range b.targets {
+		b.targets[i].needsReconcile = true
+	}
+}
+
+func (b *Bouncer) anyTargetNeedsExplicitDeleted() bool {
+	for i := range b.targets {
+		if !b.targets[i].needsReconcile && !b.targets[i].cacheSynced {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bouncer) compactActiveMap() {
+	rebuilt := make(map[int64]compactDecision, len(b.activeByID))
+	maps.Copy(rebuilt, b.activeByID)
+	b.activeByID = rebuilt
 }
 
 func (b *Bouncer) isTargetInCooldown(runner *targetRunner, now time.Time) bool {
@@ -418,34 +489,40 @@ func (b *Bouncer) anyTargetNeedsReconcile() bool {
 
 func (b *Bouncer) applyStreamDelta(streamResp crowdsec.StreamResponse) {
 	for i := range streamResp.Deleted {
-		d := &streamResp.Deleted[i]
-		if d.ID > 0 {
-			delete(b.activeByID, d.ID)
-		} else {
-			delete(b.activeByKey, fallbackDecisionKey(d))
-		}
+		b.applyDeletedDecision(&streamResp.Deleted[i])
 	}
 	for i := range streamResp.New {
-		d := &streamResp.New[i]
-		prefix, ok := netutil.NormalizePrefix(d.Scope, d.Value)
-		if !ok {
-			b.logger.Debug("skipping decision with unparseable or out-of-range IP",
-				"scope", d.Scope,
-				"value", d.Value,
-			)
-			continue
-		}
-		cd := compactDecision{
-			prefix:     prefix,
-			originID:   b.strings.intern(d.Origin),
-			typeID:     b.strings.intern(d.Type),
-			scenarioID: b.strings.intern(d.Scenario),
-		}
-		if d.ID > 0 {
-			b.activeByID[d.ID] = cd
-		} else {
-			b.activeByKey[fallbackDecisionKey(d)] = cd
-		}
+		b.applyNewDecision(&streamResp.New[i])
+	}
+}
+
+func (b *Bouncer) applyDeletedDecision(d *crowdsec.Decision) {
+	if d.ID > 0 {
+		delete(b.activeByID, d.ID)
+	} else {
+		delete(b.activeByKey, fallbackDecisionKey(d))
+	}
+}
+
+func (b *Bouncer) applyNewDecision(d *crowdsec.Decision) {
+	prefix, ok := netutil.NormalizePrefix(d.Scope, d.Value)
+	if !ok {
+		b.logger.Debug("skipping decision with unparseable or out-of-range IP",
+			"scope", d.Scope,
+			"value", d.Value,
+		)
+		return
+	}
+	cd := compactDecision{
+		prefix:     prefix,
+		originID:   b.strings.intern(d.Origin),
+		typeID:     b.strings.intern(d.Type),
+		scenarioID: b.strings.intern(d.Scenario),
+	}
+	if d.ID > 0 {
+		b.activeByID[d.ID] = cd
+	} else {
+		b.activeByKey[fallbackDecisionKey(d)] = cd
 	}
 }
 
@@ -523,51 +600,37 @@ func normalizeCachedIP(raw string) string {
 }
 
 func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem {
-	entries := make([]netutil.PrefixEntry, 0, len(b.activeByID)+len(b.activeByKey)+len(b.priorityDecisions))
+	entries := make([]netutil.CompactPrefixEntry, 0, len(b.activeByID)+len(b.activeByKey)+len(b.priorityDecisions))
 	appendAllowedEntries(b.strings, runner, b.activeByID, &entries)
 	appendAllowedEntries(b.strings, runner, b.activeByKey, &entries)
 	appendAllowedSlice(b.strings, runner, b.priorityDecisions, &entries)
 
-	merged := netutil.MergePrefixes(entries)
+	merged := netutil.MergeCompactPrefixes(entries)
 	selected := merged
 	if runner.cfg.MaxListItems > 0 && len(merged) > runner.cfg.MaxListItems {
-		ptrs := make([]*netutil.PrefixEntry, len(merged))
-		for i := range merged {
-			ptrs[i] = &merged[i]
-		}
-		slices.SortFunc(ptrs, compareByPriority)
-		desired := make(map[string]additionItem, runner.cfg.MaxListItems)
-		for _, e := range ptrs[:runner.cfg.MaxListItems] {
-			ipStr := netutil.FormatPrefix(e.Prefix)
-			desired[ipStr] = additionItem{
-				Payload: cloudflare.ItemPayload{
-					IP:      ipStr,
-					Comment: e.Comment,
-				},
-				Scenario: e.Scenario,
-				Origin:   e.Origin,
-			}
-		}
-		return desired
+		slices.SortFunc(merged, compareCompactByPriority)
+		selected = merged[:runner.cfg.MaxListItems]
 	}
 
 	desired := make(map[string]additionItem, len(selected))
 	for i := range selected {
 		e := &selected[i]
 		ipStr := netutil.FormatPrefix(e.Prefix)
+		origin := b.strings.get(e.OriginID)
+		scenario := b.strings.get(e.ScenarioID)
 		desired[ipStr] = additionItem{
 			Payload: cloudflare.ItemPayload{
 				IP:      ipStr,
-				Comment: e.Comment,
+				Comment: runner.cfg.CFCommentPrefix + ":" + scenario,
 			},
-			Scenario: e.Scenario,
-			Origin:   e.Origin,
+			Scenario: scenario,
+			Origin:   origin,
 		}
 	}
 	return desired
 }
 
-func appendAllowedEntries[K comparable](pool *stringPool, runner *targetRunner, decisions map[K]compactDecision, entries *[]netutil.PrefixEntry) {
+func appendAllowedEntries[K comparable](pool *stringPool, runner *targetRunner, decisions map[K]compactDecision, entries *[]netutil.CompactPrefixEntry) {
 	for _, cd := range decisions {
 		origin := pool.get(cd.originID)
 		dType := pool.get(cd.typeID)
@@ -575,18 +638,16 @@ func appendAllowedEntries[K comparable](pool *stringPool, runner *targetRunner, 
 		if !ok {
 			continue
 		}
-		scenario := pool.get(cd.scenarioID)
-		*entries = append(*entries, netutil.PrefixEntry{
-			Prefix:   cd.prefix,
-			Priority: prio,
-			Comment:  fmt.Sprintf("%s:%s", runner.cfg.CFCommentPrefix, scenario),
-			Origin:   origin,
-			Scenario: scenario,
+		*entries = append(*entries, netutil.CompactPrefixEntry{
+			Prefix:     cd.prefix,
+			OriginID:   cd.originID,
+			ScenarioID: cd.scenarioID,
+			Priority:   int32(prio), //nolint:gosec // priority index is bounded by configured allowed_origins length
 		})
 	}
 }
 
-func appendAllowedSlice(pool *stringPool, runner *targetRunner, decisions []compactDecision, entries *[]netutil.PrefixEntry) {
+func appendAllowedSlice(pool *stringPool, runner *targetRunner, decisions []compactDecision, entries *[]netutil.CompactPrefixEntry) {
 	for i := range decisions {
 		cd := decisions[i]
 		origin := pool.get(cd.originID)
@@ -595,23 +656,21 @@ func appendAllowedSlice(pool *stringPool, runner *targetRunner, decisions []comp
 		if !ok {
 			continue
 		}
-		scenario := pool.get(cd.scenarioID)
-		*entries = append(*entries, netutil.PrefixEntry{
-			Prefix:   cd.prefix,
-			Priority: prio,
-			Comment:  fmt.Sprintf("%s:%s", runner.cfg.CFCommentPrefix, scenario),
-			Origin:   origin,
-			Scenario: scenario,
+		*entries = append(*entries, netutil.CompactPrefixEntry{
+			Prefix:     cd.prefix,
+			OriginID:   cd.originID,
+			ScenarioID: cd.scenarioID,
+			Priority:   int32(prio), //nolint:gosec // priority index is bounded by configured allowed_origins length
 		})
 	}
 }
 
-func compareByPriority(a, b *netutil.PrefixEntry) int {
+func compareCompactByPriority(a, b netutil.CompactPrefixEntry) int {
 	if a.Priority != b.Priority {
-		return a.Priority - b.Priority
+		return cmp.Compare(a.Priority, b.Priority)
 	}
 	if a.Prefix.Bits() != b.Prefix.Bits() {
-		return a.Prefix.Bits() - b.Prefix.Bits()
+		return cmp.Compare(a.Prefix.Bits(), b.Prefix.Bits())
 	}
 	return a.Prefix.Addr().Compare(b.Prefix.Addr())
 }

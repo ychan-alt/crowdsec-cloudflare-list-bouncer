@@ -595,3 +595,72 @@ func TestListDecisions(t *testing.T) {
 		}
 	})
 }
+
+func TestStreamDecisionsFunc(t *testing.T) {
+	t.Parallel()
+
+	t.Run("streams new and deleted decisions and ignores unknown fields", func(t *testing.T) {
+		t.Parallel()
+
+		payload := `{
+			"meta": {"extra": [1, 2, 3]},
+			"deleted": [
+				{"id": 1, "origin": "blocklist-import", "type": "ban", "scope": "Ip", "value": "198.51.100.1", "scenario": "ipsum"}
+			],
+			"new": [
+				{"id": 2, "origin": "crowdsec", "type": "ban", "scope": "Ip", "value": "192.0.2.10", "scenario": "ssh-bf"},
+				{"id": 3, "origin": "cscli", "type": "ban", "scope": "Range", "value": "203.0.113.0/24", "scenario": "manual"}
+			]
+		}`
+
+		mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		client := crowdsec.NewClient("http://127.0.0.1:8080", "test-key", "0.4.12", nil, 0, &http.Client{Transport: mockTransport})
+		var gotNew, gotDeleted []crowdsec.Decision
+		stats, err := client.StreamDecisionsFunc(
+			context.Background(),
+			true,
+			func(d crowdsec.Decision) { gotNew = append(gotNew, d) },
+			func(d crowdsec.Decision) { gotDeleted = append(gotDeleted, d) },
+		)
+		if err != nil {
+			t.Fatalf("StreamDecisionsFunc() error = %v", err)
+		}
+		if stats.NewCount != 2 || stats.DeletedCount != 1 {
+			t.Fatalf("unexpected stats: %+v", stats)
+		}
+		if len(gotNew) != 2 || gotNew[0].ID != 2 || gotNew[1].Value != "203.0.113.0/24" {
+			t.Fatalf("unexpected new decisions: %+v", gotNew)
+		}
+		if len(gotDeleted) != 1 || gotDeleted[0].ID != 1 {
+			t.Fatalf("unexpected deleted decisions: %+v", gotDeleted)
+		}
+	})
+
+	t.Run("handles null new and deleted arrays", func(t *testing.T) {
+		t.Parallel()
+
+		mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"new":null,"deleted":null}`)),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		client := crowdsec.NewClient("http://127.0.0.1:8080", "test-key", "0.4.12", nil, 0, &http.Client{Transport: mockTransport})
+		stats, err := client.StreamDecisionsFunc(context.Background(), false, nil, nil)
+		if err != nil {
+			t.Fatalf("StreamDecisionsFunc() error = %v", err)
+		}
+		if stats.NewCount != 0 || stats.DeletedCount != 0 {
+			t.Fatalf("expected zero stats, got %+v", stats)
+		}
+	})
+}
