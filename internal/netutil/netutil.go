@@ -181,7 +181,7 @@ func aggregateSiblingsInPlace(filtered []PrefixEntry, minBits int) []PrefixEntry
 				break
 			}
 			parent := netip.PrefixFrom(a.Prefix.Addr(), a.Prefix.Bits()-1).Masked()
-			if parent.Addr() != a.Prefix.Addr() || !parent.Contains(b.Prefix.Addr()) {
+			if parent.Addr() != a.Prefix.Addr() || !parent.Contains(b.Prefix.Addr()) || isNonPublicPrefix(parent) {
 				break
 			}
 			winner := a
@@ -280,7 +280,7 @@ func aggregateCompactSiblings(filtered []CompactPrefixEntry, minBits int) []Comp
 				break
 			}
 			parent := netip.PrefixFrom(a.Prefix.Addr(), a.Prefix.Bits()-1).Masked()
-			if parent.Addr() != a.Prefix.Addr() || !parent.Contains(b.Prefix.Addr()) {
+			if parent.Addr() != a.Prefix.Addr() || !parent.Contains(b.Prefix.Addr()) || isNonPublicPrefix(parent) {
 				break
 			}
 			winner := a

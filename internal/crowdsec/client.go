@@ -216,10 +216,26 @@ func (c *Client) StreamDecisionsFunc(
 	endpoint := u.String()
 
 	var stats StreamStats
-	err := retry.Do(ctx, 5, 500*time.Millisecond, 10*time.Second, func(opCtx context.Context) (opErr error) {
+	err := c.doStreamGet(ctx, endpoint, "stream", func(r io.Reader) error {
+		decodedStats, decodeErr := decodeStreamResponse(r, onNew, onDeleted)
+		if decodeErr != nil {
+			return decodeErr
+		}
+		stats = decodedStats
+		return nil
+	})
+	if err != nil {
+		return StreamStats{}, fmt.Errorf("stream decisions: %w", err)
+	}
+
+	return stats, nil
+}
+
+func (c *Client) doStreamGet(ctx context.Context, endpoint, opName string, decode func(r io.Reader) error) error {
+	return retry.Do(ctx, 5, 500*time.Millisecond, 10*time.Second, func(opCtx context.Context) (opErr error) {
 		req, reqErr := newRequestWithContext(opCtx, http.MethodGet, endpoint, http.NoBody)
 		if reqErr != nil {
-			return fmt.Errorf("create stream request: %w", reqErr)
+			return fmt.Errorf("create %s request: %w", opName, reqErr)
 		}
 
 		req.Header.Set("X-Api-Key", c.apiKey)
@@ -227,18 +243,18 @@ func (c *Client) StreamDecisionsFunc(
 
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
-			return fmt.Errorf("execute stream request: %w", doErr)
+			return fmt.Errorf("execute %s request: %w", opName, doErr)
 		}
 		defer func() {
 			if closeErr := resp.Body.Close(); closeErr != nil && opErr == nil {
-				opErr = fmt.Errorf("close stream response body: %w", closeErr)
+				opErr = fmt.Errorf("close %s response body: %w", opName, closeErr)
 			}
 		}()
 
 		if resp.StatusCode != http.StatusOK {
 			errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			if readErr != nil {
-				return fmt.Errorf("read stream error body: %w", readErr)
+				return fmt.Errorf("read %s error body: %w", opName, readErr)
 			}
 			return &APIError{
 				StatusCode: resp.StatusCode,
@@ -246,19 +262,19 @@ func (c *Client) StreamDecisionsFunc(
 			}
 		}
 
-		decodedStats, decodeErr := decodeStreamResponse(io.LimitReader(resp.Body, c.maxResponseBodyBytes), onNew, onDeleted)
-		if decodeErr != nil {
-			return fmt.Errorf("decode stream response: %w", decodeErr)
+		limited := &io.LimitedReader{R: resp.Body, N: c.maxResponseBodyBytes + 1}
+		if decodeErr := decode(limited); decodeErr != nil {
+			if limited.N == 0 {
+				return fmt.Errorf("%s response body exceeded max size of %d bytes: %w", opName, c.maxResponseBodyBytes, decodeErr)
+			}
+			return fmt.Errorf("decode %s response: %w", opName, decodeErr)
 		}
-		stats = decodedStats
+		if limited.N == 0 {
+			return fmt.Errorf("%s response body exceeded max size of %d bytes", opName, c.maxResponseBodyBytes)
+		}
+
 		return nil
 	})
-
-	if err != nil {
-		return StreamStats{}, fmt.Errorf("stream decisions: %w", err)
-	}
-
-	return stats, nil
 }
 
 func decodeStreamResponse(r io.Reader, onNew, onDeleted func(Decision)) (StreamStats, error) {
@@ -337,12 +353,12 @@ func decodeDecisionArray(dec *jsontext.Decoder, cb func(Decision)) (int, error) 
 	return count, nil
 }
 
-// ListDecisions fetches active decisions from the non-stream /v1/decisions endpoint
-// filtered by the provided origins without advancing the bouncer's stream cursor.
-func (c *Client) ListDecisions(ctx context.Context, origins []string) ([]Decision, error) {
+// ListDecisionsFunc streams active decisions from the non-stream /v1/decisions endpoint
+// filtered by the provided origins without materializing a full []Decision slice in memory.
+func (c *Client) ListDecisionsFunc(ctx context.Context, origins []string, onDecision func(Decision)) (int, error) {
 	u, parseErr := url.Parse(c.baseURL + "v1/decisions")
 	if parseErr != nil {
-		return nil, fmt.Errorf("parse decisions url: %w", parseErr)
+		return 0, fmt.Errorf("parse decisions url: %w", parseErr)
 	}
 
 	if len(origins) > 0 {
@@ -350,49 +366,33 @@ func (c *Client) ListDecisions(ctx context.Context, origins []string) ([]Decisio
 		q.Set("origins", strings.Join(origins, ","))
 		u.RawQuery = q.Encode()
 	}
-	endpoint := u.String()
 
-	var result []Decision
-	err := retry.Do(ctx, 5, 500*time.Millisecond, 10*time.Second, func(opCtx context.Context) (opErr error) {
-		req, reqErr := newRequestWithContext(opCtx, http.MethodGet, endpoint, http.NoBody)
-		if reqErr != nil {
-			return fmt.Errorf("create decisions request: %w", reqErr)
+	var count int
+	err := c.doStreamGet(ctx, u.String(), "decisions", func(r io.Reader) error {
+		dec := jsontext.NewDecoder(r)
+		n, decErr := decodeDecisionArray(dec, onDecision)
+		if decErr != nil {
+			return decErr
 		}
-
-		req.Header.Set("X-Api-Key", c.apiKey)
-		req.Header.Set("User-Agent", c.userAgent)
-
-		resp, doErr := c.httpClient.Do(req)
-		if doErr != nil {
-			return fmt.Errorf("execute decisions request: %w", doErr)
-		}
-		defer func() {
-			if closeErr := resp.Body.Close(); closeErr != nil && opErr == nil {
-				opErr = fmt.Errorf("close decisions response body: %w", closeErr)
-			}
-		}()
-
-		if resp.StatusCode != http.StatusOK {
-			errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			if readErr != nil {
-				return fmt.Errorf("read decisions error body: %w", readErr)
-			}
-			return &APIError{
-				StatusCode: resp.StatusCode,
-				Message:    strings.TrimSpace(string(errBytes)),
-			}
-		}
-
-		result = nil
-		if unmarshalErr := json.UnmarshalRead(io.LimitReader(resp.Body, c.maxResponseBodyBytes), &result); unmarshalErr != nil {
-			return fmt.Errorf("unmarshal decisions response: %w", unmarshalErr)
-		}
-
+		count = n
 		return nil
 	})
-
 	if err != nil {
-		return nil, fmt.Errorf("list decisions: %w", err)
+		return count, fmt.Errorf("list decisions: %w", err)
+	}
+
+	return count, nil
+}
+
+// ListDecisions fetches active decisions from the non-stream /v1/decisions endpoint
+// filtered by the provided origins without advancing the bouncer's stream cursor.
+func (c *Client) ListDecisions(ctx context.Context, origins []string) ([]Decision, error) {
+	var result []Decision
+	_, err := c.ListDecisionsFunc(ctx, origins, func(d Decision) {
+		result = append(result, d)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return result, nil

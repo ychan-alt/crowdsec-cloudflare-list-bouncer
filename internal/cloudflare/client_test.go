@@ -1161,3 +1161,53 @@ func TestFindItemByIP_PaginatesAcrossPages(t *testing.T) {
 		t.Fatalf("expected id-exact found on page 2, got found=%v item=%+v", found, item)
 	}
 }
+
+func TestAPIResponse_MessagesAcceptsObjects(t *testing.T) {
+	t.Parallel()
+
+	mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				`{"success":true,"messages":[{"code":1,"message":"object notice"}],"result":[{"id":"id-msg","ip":"192.0.2.5"}]}`,
+			)),
+			Header: make(http.Header),
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-msg-obj", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	items, err := client.ListItems(context.Background(), "acc1", "list1")
+	if err != nil {
+		t.Fatalf("ListItems() failed on object messages: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "id-msg" {
+		t.Fatalf("unexpected items: %+v", items)
+	}
+}
+
+func TestFindItemByIP_CanonicalIPv6Match(t *testing.T) {
+	t.Parallel()
+
+	mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				`{"success":true,"result":[{"id":"id-v6-other","ip":"2001:db8::/63"},{"id":"id-v6-exact","ip":"2001:0db8:0000:0000::/64"}]}`,
+			)),
+			Header: make(http.Header),
+		}, nil
+	})
+
+	client := cloudflare.NewClient("cf-v6", &http.Client{Transport: mockTransport})
+	client.SetBaseURL("http://127.0.0.1:8080/")
+
+	item, found, err := client.FindItemByIP(context.Background(), "acc1", "list1", "2001:db8::/64")
+	if err != nil {
+		t.Fatalf("FindItemByIP() unexpected error: %v", err)
+	}
+	if !found || item.ID != "id-v6-exact" {
+		t.Fatalf("expected id-v6-exact, got found=%v item=%+v", found, item)
+	}
+}

@@ -345,4 +345,29 @@ func TestMergePrefixes(t *testing.T) {
 			t.Errorf("expected IPv6 /64s to merge into 2001:db8::/63, got %s", merged[4].Prefix)
 		}
 	})
+
+	t.Run("does not fold siblings into a non-public parent prefix", func(t *testing.T) {
+		t.Parallel()
+		// 100.64.0.0/10 is CGNAT; verify sibling folding stops before creating any non-public parent.
+		// Using 10.0.0.0/9 + 10.128.0.0/9 directly (bypassing NormalizePrefix) guards MergePrefixes
+		// and MergeCompactPrefixes against non-public parents even from external callers.
+		a := netip.MustParsePrefix("10.0.0.0/9")
+		b := netip.MustParsePrefix("10.128.0.0/9")
+
+		merged := netutil.MergePrefixes([]netutil.PrefixEntry{
+			{Prefix: a, Priority: 0},
+			{Prefix: b, Priority: 0},
+		})
+		if len(merged) != 2 {
+			t.Fatalf("MergePrefixes folded siblings into non-public parent: %+v", merged)
+		}
+
+		compact := netutil.MergeCompactPrefixes([]netutil.CompactPrefixEntry{
+			{Prefix: a, Priority: 0},
+			{Prefix: b, Priority: 0},
+		})
+		if len(compact) != 2 {
+			t.Fatalf("MergeCompactPrefixes folded siblings into non-public parent: %+v", compact)
+		}
+	})
 }

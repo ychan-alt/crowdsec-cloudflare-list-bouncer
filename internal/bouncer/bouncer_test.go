@@ -1,6 +1,7 @@
 package bouncer_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -8,8 +9,11 @@ import (
 	"net/http"
 	"net/netip"
 	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/bouncer"
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/cloudflare"
@@ -1228,4 +1232,243 @@ func BenchmarkSyncTick_160kDecisions(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(afterStartup.HeapAlloc)/(1024*1024), "startup_heap_MiB")
+}
+
+type failingThenOKStreamer struct {
+	calls   []bool
+	cancel  context.CancelFunc
+	failed  bool
+	matched atomic.Int32
+}
+
+func (m *failingThenOKStreamer) StreamDecisions(_ context.Context, startup bool) (crowdsec.StreamResponse, error) {
+	m.calls = append(m.calls, startup)
+	switch len(m.calls) {
+	case 1:
+		return crowdsec.StreamResponse{}, nil
+	case 2:
+		m.failed = true
+		return crowdsec.StreamResponse{}, errors.New("lapi restarted")
+	default:
+		if startup {
+			m.matched.Add(1)
+		}
+		if m.cancel != nil {
+			m.cancel()
+		}
+		return crowdsec.StreamResponse{}, nil
+	}
+}
+
+func TestRun_ResetsStartupTrueAfterStreamError(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-startup-reset",
+		CFApiToken:              "tok-sr",
+		CFAccountID:             "acc-sr",
+		CFListID:                "list-sr",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 5 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mockCS := &failingThenOKStreamer{cancel: cancel}
+	mockCF := &mockCFManager{}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(mockCS.calls) < 3 || !mockCS.calls[0] || mockCS.calls[1] || !mockCS.calls[2] || !mockCS.failed {
+		t.Fatalf("expected startup sequence [true false true], got %v", mockCS.calls)
+	}
+}
+
+func TestSyncTick_TruncatesLongUTF8Comment(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-long-comment",
+		CFApiToken:              "tok-lc",
+		CFAccountID:             "acc-lc",
+		CFListID:                "list-lc",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+	longScenario := strings.Repeat("é", 300) // 600 UTF-8 bytes
+	mockCS := &mockCSStreamer{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testLocalIP10, Scenario: longScenario},
+			},
+		},
+	}
+	mockCF := &mockCFManager{}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("SyncTick() error = %v", err)
+	}
+	if len(mockCF.addedItems) != 1 {
+		t.Fatalf("expected 1 added item, got %d", len(mockCF.addedItems))
+	}
+	comment := mockCF.addedItems[0].Comment
+	if len(comment) > 500 || !utf8.ValidString(comment) {
+		t.Fatalf("expected valid UTF-8 comment <= 500 bytes, got len=%d valid=%v", len(comment), utf8.ValidString(comment))
+	}
+}
+
+type mockCSStreamListOverlay struct {
+	listErr       error
+	resp          crowdsec.StreamResponse
+	listDecisions []crowdsec.Decision
+	listCalls     int
+}
+
+func (m *mockCSStreamListOverlay) StreamDecisions(_ context.Context, _ bool) (crowdsec.StreamResponse, error) {
+	return m.resp, nil
+}
+
+func (m *mockCSStreamListOverlay) ListDecisionsFunc(_ context.Context, _ []string, onDecision func(crowdsec.Decision)) (int, error) {
+	m.listCalls++
+	if m.listErr != nil {
+		return 0, m.listErr
+	}
+	for _, d := range m.listDecisions {
+		if onDecision != nil {
+			onDecision(d)
+		}
+	}
+	return len(m.listDecisions), nil
+}
+
+func TestSyncTick_PriorityOverlayStreamingAndIdleThrottle(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-stream-overlay",
+		CFApiToken:              "tok-so",
+		CFAccountID:             "acc-so",
+		CFListID:                "list-so",
+		CFCommentPrefix:         "cs",
+		MaxListItems:            5,
+		HasWildcardOrigin:       true,
+		WildcardPriority:        1,
+		AllowedOrigins:          []string{testOriginCrowdSec, "*"},
+		OriginPriority:          map[string]int{testOriginCrowdSec: 0},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	// 10s poll -> 1m priority refresh interval.
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Second}
+
+	mockCS := &mockCSStreamListOverlay{
+		resp: crowdsec.StreamResponse{
+			New: []crowdsec.Decision{
+				{ID: 1, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.1", Scenario: testScenarioIPsum},
+			},
+		},
+		listDecisions: []crowdsec.Decision{
+			{ID: 10, Origin: testOriginCrowdSec, Type: testTypeBan, Scope: "Ip", Value: testLocalIP10, Scenario: testScenarioHTTP403},
+		},
+	}
+	mockCF := &mockCFManager{}
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("startup SyncTick() error = %v", err)
+	}
+	if mockCS.listCalls != 1 {
+		t.Fatalf("expected 1 streaming overlay call on startup, got %d", mockCS.listCalls)
+	}
+
+	// Idle tick (no new/deleted) must be throttled and skip /v1/decisions.
+	mockCS.resp = crowdsec.StreamResponse{}
+	if err := b.SyncTick(context.Background(), false); err != nil {
+		t.Fatalf("idle SyncTick() error = %v", err)
+	}
+	if mockCS.listCalls != 1 {
+		t.Fatalf("expected idle tick to throttle overlay refresh, got %d calls", mockCS.listCalls)
+	}
+
+	// Tick with a stream delta refreshes immediately; if it fails, next idle tick retries (priorityDirty).
+	mockCS.resp = crowdsec.StreamResponse{
+		New: []crowdsec.Decision{
+			{ID: 2, Origin: testOriginBlocklistImport, Type: testTypeBan, Scope: "Ip", Value: "198.51.100.2", Scenario: testScenarioIPsum},
+		},
+	}
+	mockCS.listErr = errors.New("temporary lapi error")
+	if err := b.SyncTick(context.Background(), false); err != nil {
+		t.Fatalf("delta SyncTick() error = %v", err)
+	}
+	if mockCS.listCalls != 2 {
+		t.Fatalf("expected delta tick to refresh overlay, got %d calls", mockCS.listCalls)
+	}
+
+	mockCS.resp = crowdsec.StreamResponse{}
+	mockCS.listErr = nil
+	if err := b.SyncTick(context.Background(), false); err != nil {
+		t.Fatalf("retry idle SyncTick() error = %v", err)
+	}
+	if mockCS.listCalls != 3 {
+		t.Fatalf("expected priorityDirty retry on next tick, got %d calls", mockCS.listCalls)
+	}
+}
+
+func TestSyncTick_SummarizesLargeBatchLogs(t *testing.T) {
+	t.Parallel()
+
+	target := config.TargetConfig{
+		Name:                    "target-batch-logs",
+		CFApiToken:              "tok-bl",
+		CFAccountID:             "acc-bl",
+		CFListID:                "list-bl",
+		CFCommentPrefix:         "cs",
+		AllowedOriginsSet:       map[string]struct{}{testOriginCrowdSec: {}},
+		AllowedDecisionTypesSet: map[string]struct{}{testTypeBan: {}},
+	}
+	mainCfg := config.MainConfig{Targets: []config.TargetConfig{target}, PollInterval: 10 * time.Millisecond}
+
+	decisions := make([]crowdsec.Decision, 0, 25)
+	for i := range 25 {
+		decisions = append(decisions, crowdsec.Decision{
+			ID:       int64(i + 1),
+			Origin:   testOriginCrowdSec,
+			Type:     testTypeBan,
+			Scope:    "Ip",
+			Value:    netip.AddrFrom4([4]byte{198, 51, 100, byte(i*2 + 1)}).String(),
+			Scenario: testScenarioSSHBF,
+		})
+	}
+	mockCS := &mockCSStreamer{resp: crowdsec.StreamResponse{New: decisions}}
+	mockCF := &mockCFManager{foundUUID: "u1"}
+	var logBuf bytes.Buffer
+	b := bouncer.New(&mainCfg, mockCS, func(_ string) bouncer.CloudflareListManager { return mockCF }, slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	if err := b.SyncTick(context.Background(), true); err != nil {
+		t.Fatalf("startup SyncTick() error = %v", err)
+	}
+	if got := strings.Count(logBuf.String(), "added IP"); got != 1 || !strings.Contains(logBuf.String(), "count=25") {
+		t.Fatalf("expected 1 summarized add log with count=25, got %d in:\n%s", got, logBuf.String())
+	}
+
+	logBuf.Reset()
+	listItems := make([]cloudflare.ListItem, 0, len(decisions))
+	for _, d := range decisions {
+		listItems = append(listItems, cloudflare.ListItem{ID: "id-" + d.Value, IP: d.Value})
+	}
+	mockCF.listItems = listItems
+	mockCS.resp = crowdsec.StreamResponse{Deleted: decisions}
+	if err := b.SyncTick(context.Background(), false); err != nil {
+		t.Fatalf("delete SyncTick() error = %v", err)
+	}
+	if got := strings.Count(logBuf.String(), "removed IP"); got != 1 || !strings.Contains(logBuf.String(), "count=25") {
+		t.Fatalf("expected 1 summarized delete log with count=25, got %d in:\n%s", got, logBuf.String())
+	}
 }

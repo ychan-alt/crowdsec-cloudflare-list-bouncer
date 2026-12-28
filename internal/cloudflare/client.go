@@ -5,11 +5,13 @@ package cloudflare
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -103,7 +105,7 @@ type APIResponse[T any] struct {
 	Result     T               `json:"result"`
 	ResultInfo *ListResultInfo `json:"result_info,omitempty"`
 	Errors     []APIError      `json:"errors"`
-	Messages   []string        `json:"messages"`
+	Messages   jsontext.Value  `json:"messages"`
 	Success    bool            `json:"success"`
 }
 
@@ -224,7 +226,6 @@ func (c *Client) AddItems(ctx context.Context, accountID, listID string, items [
 // FindItemByIP searches for an existing item in the list matching the given IP, returning its UUID if found.
 func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string) (ListItem, bool, error) {
 	escapedIP := url.QueryEscape(ip)
-	normTarget := strings.TrimSuffix(strings.TrimSpace(ip), "/32")
 	seenCursors := make(map[string]struct{})
 	cursor := ""
 
@@ -239,7 +240,7 @@ func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string)
 			return ListItem{}, false, fmt.Errorf("search item by ip %q: %w", ip, err)
 		}
 
-		if item, ok := matchListItemByIP(respEnvelope.Result, normTarget); ok {
+		if item, ok := matchListItemByIP(respEnvelope.Result, ip); ok {
 			return item, true, nil
 		}
 
@@ -258,7 +259,17 @@ func (c *Client) FindItemByIP(ctx context.Context, accountID, listID, ip string)
 	return ListItem{}, false, nil
 }
 
-func matchListItemByIP(items []ListItem, normTarget string) (ListItem, bool) {
+func matchListItemByIP(items []ListItem, rawTarget string) (ListItem, bool) {
+	if targetPfx, ok := parseCanonicalIPOrPrefix(rawTarget); ok {
+		for _, item := range items {
+			if candPfx, valid := parseCanonicalIPOrPrefix(item.IP); valid && candPfx == targetPfx {
+				return item, true
+			}
+		}
+		return ListItem{}, false
+	}
+
+	normTarget := strings.TrimSuffix(strings.TrimSpace(rawTarget), "/32")
 	for _, item := range items {
 		normItem := strings.TrimSuffix(strings.TrimSpace(item.IP), "/32")
 		if strings.EqualFold(normItem, normTarget) {
@@ -266,6 +277,28 @@ func matchListItemByIP(items []ListItem, normTarget string) (ListItem, bool) {
 		}
 	}
 	return ListItem{}, false
+}
+
+func parseCanonicalIPOrPrefix(raw string) (netip.Prefix, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return netip.Prefix{}, false
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+		if pfx.Addr().Is4In6() {
+			bits := pfx.Bits() - 96
+			if bits < 0 {
+				return netip.Prefix{}, false
+			}
+			return netip.PrefixFrom(pfx.Addr().Unmap(), bits).Masked(), true
+		}
+		return netip.PrefixFrom(pfx.Addr(), pfx.Bits()).Masked(), true
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		addr = addr.Unmap()
+		return netip.PrefixFrom(addr, addr.BitLen()).Masked(), true
+	}
+	return netip.Prefix{}, false
 }
 
 // ListItems retrieves all items currently stored in the specified Cloudflare list using cursor pagination.

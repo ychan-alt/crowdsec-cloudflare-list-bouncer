@@ -663,4 +663,88 @@ func TestStreamDecisionsFunc(t *testing.T) {
 			t.Fatalf("expected zero stats, got %+v", stats)
 		}
 	})
+
+	t.Run("returns explicit error when body exceeds max size", func(t *testing.T) {
+		t.Parallel()
+
+		payload := `{"new":[{"id":1,"origin":"crowdsec","type":"ban","scope":"Ip","value":"192.0.2.10","scenario":"ssh-bf"}]}`
+		mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		client := crowdsec.NewClient("http://127.0.0.1:8080", "test-key", "0.4.13", nil, 32, &http.Client{Transport: mockTransport})
+		_, err := client.StreamDecisionsFunc(context.Background(), true, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeded max size") {
+			t.Fatalf("expected exceeded max size error, got %v", err)
+		}
+	})
+}
+
+func TestListDecisionsFunc(t *testing.T) {
+	t.Parallel()
+
+	const (
+		originCrowdSec = "crowdsec"
+		originCSCLI    = "cscli"
+	)
+
+	t.Run("streams decisions without buffering full slice", func(t *testing.T) {
+		t.Parallel()
+
+		payload := `[
+			{"id": 1, "origin": "crowdsec", "type": "ban", "scope": "Ip", "value": "192.0.2.1", "scenario": "ssh-bf"},
+			{"id": 2, "origin": "cscli", "type": "ban", "scope": "Ip", "value": "192.0.2.2", "scenario": "manual"}
+		]`
+		mockTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		client := crowdsec.NewClient("http://127.0.0.1:8080", "test-key", "0.4.13", nil, 0, &http.Client{Transport: mockTransport})
+		var got []crowdsec.Decision
+		count, err := client.ListDecisionsFunc(context.Background(), []string{originCrowdSec, originCSCLI}, func(d crowdsec.Decision) {
+			got = append(got, d)
+		})
+		if err != nil {
+			t.Fatalf("ListDecisionsFunc() error = %v", err)
+		}
+		if count != 2 || len(got) != 2 || got[1].Origin != originCSCLI {
+			t.Fatalf("unexpected streamed decisions: count=%d got=%+v", count, got)
+		}
+	})
+
+	t.Run("returns explicit error on HTTP error or max body overflow", func(t *testing.T) {
+		t.Parallel()
+
+		errTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Body:       io.NopCloser(strings.NewReader("unauthorized")),
+				Header:     make(http.Header),
+			}, nil
+		})
+		errClient := crowdsec.NewClient("http://127.0.0.1:8080", "bad", "0.4.13", nil, 0, &http.Client{Transport: errTransport})
+		if _, err := errClient.ListDecisionsFunc(context.Background(), []string{originCrowdSec}, nil); err == nil {
+			t.Fatal("expected HTTP error from ListDecisionsFunc")
+		}
+
+		bigTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`[{"id":1,"origin":"crowdsec","type":"ban","scope":"Ip","value":"192.0.2.1","scenario":"ssh-bf"}]`)),
+				Header:     make(http.Header),
+			}, nil
+		})
+		bigClient := crowdsec.NewClient("http://127.0.0.1:8080", "ok", "0.4.13", nil, 32, &http.Client{Transport: bigTransport})
+		if _, err := bigClient.ListDecisionsFunc(context.Background(), []string{originCrowdSec}, nil); err == nil || !strings.Contains(err.Error(), "exceeded max size") {
+			t.Fatalf("expected exceeded max size error, got %v", err)
+		}
+	})
 }

@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/cloudflare"
 	"github.com/webstudiobond/crowdsec-cloudflare-list-bouncer/internal/config"
@@ -24,12 +25,19 @@ import (
 const (
 	bulkLookupThreshold        = 10
 	bulkDeleteCompactThreshold = 10_000
+	activePeakCompactThreshold = 20_000
+	stringPoolInitialCompactAt = 4096
+	maxCFCommentBytes          = 500
+	verboseLogLimit            = 20
 	baseSyncErrorBackoff       = 30 * time.Second
 	maxSyncErrorBackoff        = 15 * time.Minute
 	baseRateLimitBackoff       = 1 * time.Minute
 	maxRateLimitBackoff        = 1 * time.Hour
 	crowdsecRateLimitBase      = 1 * time.Hour
 	crowdsecRateLimitMax       = 24 * time.Hour
+	minPriorityRefreshInterval = 1 * time.Minute
+	maxPriorityRefreshInterval = 5 * time.Minute
+	priorityRefreshMultiplier  = 6
 )
 
 // CrowdSecStreamer abstracts decision streaming operations for testing and decoupling.
@@ -48,6 +56,12 @@ type CrowdSecStreamConsumer interface {
 // high-priority decisions behind longer-lived wildcard/blocklist decisions.
 type CrowdSecDecisionLister interface {
 	ListDecisions(ctx context.Context, origins []string) ([]crowdsec.Decision, error)
+}
+
+// CrowdSecDecisionStreamLister optionally streams /v1/decisions token-by-token so
+// priority-origin refreshes never materialize a full []crowdsec.Decision slice in memory.
+type CrowdSecDecisionStreamLister interface {
+	ListDecisionsFunc(ctx context.Context, origins []string, onDecision func(crowdsec.Decision)) (int, error)
 }
 
 // CloudflareListManager abstracts account list modifications for testing and decoupling.
@@ -117,17 +131,22 @@ func (p *stringPool) get(id uint32) string {
 
 // Bouncer encapsulates the state and dependencies required for synchronization.
 type Bouncer struct {
-	csClient          CrowdSecStreamer
-	logger            *slog.Logger
-	strings           *stringPool
-	activeByID        map[int64]compactDecision
-	activeByKey       map[string]compactDecision
-	accountCooldowns  map[string]time.Time
-	accountFailures   map[string]int
-	priorityOrigins   []string
-	priorityDecisions []compactDecision
-	targets           []targetRunner
-	cfg               config.MainConfig
+	lastPriorityRefresh     time.Time
+	csClient                CrowdSecStreamer
+	logger                  *slog.Logger
+	strings                 *stringPool
+	activeByID              map[int64]compactDecision
+	activeByKey             map[string]compactDecision
+	accountCooldowns        map[string]time.Time
+	accountFailures         map[string]int
+	priorityOrigins         []string
+	priorityDecisions       []compactDecision
+	targets                 []targetRunner
+	cfg                     config.MainConfig
+	priorityRefreshInterval time.Duration
+	activePeakSize          int
+	stringPoolCompactAt     int
+	priorityDirty           bool
 }
 
 // New constructs an initialized Bouncer with all configured target runners.
@@ -144,17 +163,26 @@ func New(cfg *config.MainConfig, csClient CrowdSecStreamer, cfClientFactory func
 	}
 
 	return &Bouncer{
-		cfg:              *cfg,
-		csClient:         csClient,
-		strings:          newStringPool(),
-		activeByID:       make(map[int64]compactDecision),
-		activeByKey:      make(map[string]compactDecision),
-		accountCooldowns: make(map[string]time.Time),
-		accountFailures:  make(map[string]int),
-		priorityOrigins:  collectPriorityOrigins(cfg.Targets),
-		targets:          runners,
-		logger:           logger,
+		cfg:                     *cfg,
+		csClient:                csClient,
+		strings:                 newStringPool(),
+		activeByID:              make(map[int64]compactDecision),
+		activeByKey:             make(map[string]compactDecision),
+		accountCooldowns:        make(map[string]time.Time),
+		accountFailures:         make(map[string]int),
+		priorityOrigins:         collectPriorityOrigins(cfg.Targets),
+		targets:                 runners,
+		logger:                  logger,
+		priorityRefreshInterval: computePriorityRefreshInterval(cfg.PollInterval),
+		stringPoolCompactAt:     stringPoolInitialCompactAt,
 	}
+}
+
+func computePriorityRefreshInterval(pollInterval time.Duration) time.Duration {
+	if pollInterval < time.Second {
+		return 0
+	}
+	return min(max(pollInterval*priorityRefreshMultiplier, minPriorityRefreshInterval), maxPriorityRefreshInterval)
 }
 
 func collectPriorityOrigins(targets []config.TargetConfig) []string {
@@ -216,6 +244,7 @@ func (b *Bouncer) Run(ctx context.Context) error {
 	for {
 		if err := b.SyncTick(ctx, startup); err != nil {
 			b.logger.Error("synchronization tick failed", "error", err)
+			startup = true
 		} else {
 			startup = false
 		}
@@ -245,7 +274,8 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 		return err
 	}
 
-	priorityChanged := b.refreshPriorityDecisions(ctx)
+	b.activePeakSize = max(b.activePeakSize, len(b.activeByID))
+	priorityChanged := b.refreshPriorityDecisions(ctx, startup, stats)
 
 	if stats.NewCount == 0 && stats.DeletedCount == 0 && !priorityChanged && !b.anyTargetNeedsReconcile() {
 		return nil
@@ -265,10 +295,13 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 		}
 	}
 
-	if stats.DeletedCount >= bulkDeleteCompactThreshold {
+	shouldCompactMap := stats.DeletedCount >= bulkDeleteCompactThreshold ||
+		(b.activePeakSize >= activePeakCompactThreshold && len(b.activeByID) <= b.activePeakSize/2)
+	if shouldCompactMap {
 		b.compactActiveMap()
 	}
-	if startup || stats.DeletedCount >= bulkDeleteCompactThreshold || stats.NewCount >= bulkDeleteCompactThreshold {
+	poolCompacted := b.compactStringPoolIfNeeded()
+	if startup || shouldCompactMap || poolCompacted || stats.NewCount >= bulkDeleteCompactThreshold {
 		debug.FreeOSMemory()
 	}
 
@@ -329,7 +362,12 @@ func (b *Bouncer) ingestDecisionStream(ctx context.Context, startup bool) (crowd
 func (b *Bouncer) resetStartupState() {
 	b.activeByID = make(map[int64]compactDecision)
 	clear(b.activeByKey)
+	b.strings = newStringPool()
+	b.activePeakSize = 0
+	b.stringPoolCompactAt = stringPoolInitialCompactAt
 	b.priorityDecisions = nil
+	b.lastPriorityRefresh = time.Time{}
+	b.priorityDirty = false
 	for i := range b.targets {
 		b.targets[i].needsReconcile = true
 	}
@@ -348,6 +386,37 @@ func (b *Bouncer) compactActiveMap() {
 	rebuilt := make(map[int64]compactDecision, len(b.activeByID))
 	maps.Copy(rebuilt, b.activeByID)
 	b.activeByID = rebuilt
+	b.activePeakSize = len(b.activeByID)
+}
+
+func (b *Bouncer) compactStringPoolIfNeeded() bool {
+	if len(b.strings.items) < b.stringPoolCompactAt {
+		return false
+	}
+
+	nextPool := newStringPool()
+	remap := func(cd compactDecision) compactDecision {
+		return compactDecision{
+			prefix:     cd.prefix,
+			originID:   nextPool.intern(b.strings.get(cd.originID)),
+			typeID:     nextPool.intern(b.strings.get(cd.typeID)),
+			scenarioID: nextPool.intern(b.strings.get(cd.scenarioID)),
+		}
+	}
+	for id, cd := range b.activeByID {
+		b.activeByID[id] = remap(cd)
+	}
+	for k, cd := range b.activeByKey {
+		b.activeByKey[k] = remap(cd)
+	}
+	for i := range b.priorityDecisions {
+		b.priorityDecisions[i] = remap(b.priorityDecisions[i])
+	}
+	slices.SortFunc(b.priorityDecisions, compareCompactDecision)
+
+	b.strings = nextPool
+	b.stringPoolCompactAt = max(stringPoolInitialCompactAt, len(nextPool.items)*2)
+	return true
 }
 
 func (b *Bouncer) isTargetInCooldown(runner *targetRunner, now time.Time) bool {
@@ -428,38 +497,81 @@ func exponentialBackoff(base, maxDelay time.Duration, failures int) time.Duratio
 	return min(delay, maxDelay)
 }
 
-func (b *Bouncer) refreshPriorityDecisions(ctx context.Context) bool {
-	if len(b.priorityOrigins) == 0 {
+func (b *Bouncer) shouldRefreshPriority(startup bool, stats crowdsec.StreamStats) bool {
+	return startup ||
+		b.priorityDirty ||
+		stats.NewCount > 0 ||
+		stats.DeletedCount > 0 ||
+		b.lastPriorityRefresh.IsZero() ||
+		b.priorityRefreshInterval <= 0 ||
+		time.Since(b.lastPriorityRefresh) >= b.priorityRefreshInterval
+}
+
+func (b *Bouncer) refreshPriorityDecisions(ctx context.Context, startup bool, stats crowdsec.StreamStats) bool {
+	if len(b.priorityOrigins) == 0 || !b.shouldRefreshPriority(startup, stats) {
 		return false
 	}
-	lister, ok := b.csClient.(CrowdSecDecisionLister)
-	if !ok {
+	next, supported, err := b.fetchPriorityDecisions(ctx)
+	if !supported {
 		return false
 	}
-	decisions, err := lister.ListDecisions(ctx, b.priorityOrigins)
 	if err != nil {
+		b.priorityDirty = true
 		b.logger.Warn("failed fetching priority origin decisions", "origins", b.priorityOrigins, "error", err)
 		return false
 	}
-	next := make([]compactDecision, 0, len(decisions))
-	for i := range decisions {
-		d := &decisions[i]
-		prefix, valid := netutil.NormalizePrefix(d.Scope, d.Value)
-		if !valid {
-			continue
-		}
-		next = append(next, compactDecision{
-			prefix:     prefix,
-			originID:   b.strings.intern(d.Origin),
-			typeID:     b.strings.intern(d.Type),
-			scenarioID: b.strings.intern(d.Scenario),
-		})
-	}
+
 	slices.SortFunc(next, compareCompactDecision)
 	next = slices.Compact(next)
 	changed := !slices.Equal(b.priorityDecisions, next)
 	b.priorityDecisions = next
+	b.lastPriorityRefresh = time.Now()
+	b.priorityDirty = false
 	return changed
+}
+
+func (b *Bouncer) fetchPriorityDecisions(ctx context.Context) ([]compactDecision, bool, error) {
+	if streamLister, ok := b.csClient.(CrowdSecDecisionStreamLister); ok {
+		var next []compactDecision
+		_, err := streamLister.ListDecisionsFunc(ctx, b.priorityOrigins, func(d crowdsec.Decision) {
+			if cd, valid := b.toCompactDecision(&d); valid {
+				next = append(next, cd)
+			}
+		})
+		if err != nil {
+			return nil, true, fmt.Errorf("stream priority decisions: %w", err)
+		}
+		return next, true, nil
+	}
+
+	lister, ok := b.csClient.(CrowdSecDecisionLister)
+	if !ok {
+		return nil, false, nil
+	}
+	decisions, err := lister.ListDecisions(ctx, b.priorityOrigins)
+	if err != nil {
+		return nil, true, fmt.Errorf("list priority decisions: %w", err)
+	}
+	next := make([]compactDecision, 0, len(decisions))
+	for i := range decisions {
+		if cd, valid := b.toCompactDecision(&decisions[i]); valid {
+			next = append(next, cd)
+		}
+	}
+	return next, true, nil
+}
+
+func (b *Bouncer) toCompactDecision(d *crowdsec.Decision) (compactDecision, bool) {
+	prefix, valid := netutil.NormalizePrefix(d.Scope, d.Value)
+	if !valid {
+		return compactDecision{}, false
+	}
+	return compactDecision{
+		prefix:     prefix,
+		originID:   b.strings.intern(d.Origin),
+		typeID:     b.strings.intern(d.Type),
+		scenarioID: b.strings.intern(d.Scenario),
+	}, true
 }
 
 func compareCompactDecision(a, b compactDecision) int {
@@ -621,13 +733,24 @@ func (b *Bouncer) buildDesiredMap(runner *targetRunner) map[string]additionItem 
 		desired[ipStr] = additionItem{
 			Payload: cloudflare.ItemPayload{
 				IP:      ipStr,
-				Comment: runner.cfg.CFCommentPrefix + ":" + scenario,
+				Comment: truncateUTF8(runner.cfg.CFCommentPrefix+":"+scenario, maxCFCommentBytes),
 			},
 			Scenario: scenario,
 			Origin:   origin,
 		}
 	}
 	return desired
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func appendAllowedEntries[K comparable](pool *stringPool, runner *targetRunner, decisions map[K]compactDecision, entries *[]netutil.CompactPrefixEntry) {
@@ -767,13 +890,33 @@ func (b *Bouncer) applyAdditions(ctx context.Context, runner *targetRunner, addi
 		if _, exists := runner.cfCache[item.Payload.IP]; !exists {
 			runner.cfCache[item.Payload.IP] = ""
 		}
+	}
+	logAppliedAdditions(ctx, runner, additions)
+	return nil
+}
+
+func logAppliedAdditions(ctx context.Context, runner *targetRunner, additions []additionItem) {
+	if len(additions) > verboseLogLimit {
+		runner.logger.Info("added IPs to cloudflare list", "count", len(additions))
+		if !runner.logger.Enabled(ctx, slog.LevelDebug) {
+			return
+		}
+		for _, item := range additions {
+			runner.logger.Debug("added IP to cloudflare list",
+				"ip", item.Payload.IP,
+				"origin", item.Origin,
+				"reason", item.Scenario,
+			)
+		}
+		return
+	}
+	for _, item := range additions {
 		runner.logger.Info("added IP to cloudflare list",
 			"ip", item.Payload.IP,
 			"origin", item.Origin,
 			"reason", item.Scenario,
 		)
 	}
-	return nil
 }
 
 func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, deletions []deletionItem, cacheFresh bool) (bool, error) {
@@ -796,13 +939,33 @@ func (b *Bouncer) applyDeletions(ctx context.Context, runner *targetRunner, dele
 
 	for _, del := range resolved {
 		delete(runner.cfCache, del.IP)
+	}
+	logAppliedDeletions(ctx, runner, resolved)
+	return lookupFailed, nil
+}
+
+func logAppliedDeletions(ctx context.Context, runner *targetRunner, resolved []deletionItem) {
+	if len(resolved) > verboseLogLimit {
+		runner.logger.Info("removed IPs from cloudflare list", "count", len(resolved))
+		if !runner.logger.Enabled(ctx, slog.LevelDebug) {
+			return
+		}
+		for _, del := range resolved {
+			runner.logger.Debug("removed IP from cloudflare list",
+				"ip", del.IP,
+				"origin", del.Origin,
+				"reason", del.Scenario,
+			)
+		}
+		return
+	}
+	for _, del := range resolved {
 		runner.logger.Info("removed IP from cloudflare list",
 			"ip", del.IP,
 			"origin", del.Origin,
 			"reason", del.Scenario,
 		)
 	}
-	return lookupFailed, nil
 }
 
 func countUnknownDeletionIDs(deletions []deletionItem) int {
