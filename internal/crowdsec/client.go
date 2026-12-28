@@ -232,7 +232,7 @@ func (c *Client) StreamDecisionsFunc(
 }
 
 func (c *Client) doStreamGet(ctx context.Context, endpoint, opName string, decode func(r io.Reader) error) error {
-	return retry.Do(ctx, 5, 500*time.Millisecond, 10*time.Second, func(opCtx context.Context) (opErr error) {
+	err := retry.Do(ctx, 5, 500*time.Millisecond, 10*time.Second, func(opCtx context.Context) (opErr error) {
 		req, reqErr := newRequestWithContext(opCtx, http.MethodGet, endpoint, http.NoBody)
 		if reqErr != nil {
 			return fmt.Errorf("create %s request: %w", opName, reqErr)
@@ -275,6 +275,10 @@ func (c *Client) doStreamGet(ctx context.Context, endpoint, opName string, decod
 
 		return nil
 	})
+	if err != nil {
+		return fmt.Errorf("execute %s retry loop: %w", opName, err)
+	}
+	return nil
 }
 
 func decodeStreamResponse(r io.Reader, onNew, onDeleted func(Decision)) (StreamStats, error) {

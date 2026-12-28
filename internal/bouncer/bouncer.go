@@ -295,6 +295,11 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 		}
 	}
 
+	b.maintenanceAfterSync(startup, stats)
+	return nil
+}
+
+func (b *Bouncer) maintenanceAfterSync(startup bool, stats crowdsec.StreamStats) {
 	shouldCompactMap := stats.DeletedCount >= bulkDeleteCompactThreshold ||
 		(b.activePeakSize >= activePeakCompactThreshold && len(b.activeByID) <= b.activePeakSize/2)
 	if shouldCompactMap {
@@ -304,8 +309,6 @@ func (b *Bouncer) SyncTick(ctx context.Context, startup bool) error {
 	if startup || shouldCompactMap || poolCompacted || stats.NewCount >= bulkDeleteCompactThreshold {
 		debug.FreeOSMemory()
 	}
-
-	return nil
 }
 
 func (b *Bouncer) ingestDecisionStream(ctx context.Context, startup bool) (crowdsec.StreamStats, []crowdsec.Decision, error) {

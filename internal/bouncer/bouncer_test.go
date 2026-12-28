@@ -1235,10 +1235,10 @@ func BenchmarkSyncTick_160kDecisions(b *testing.B) {
 }
 
 type failingThenOKStreamer struct {
-	calls   []bool
 	cancel  context.CancelFunc
-	failed  bool
+	calls   []bool
 	matched atomic.Int32
+	failed  bool
 }
 
 func (m *failingThenOKStreamer) StreamDecisions(_ context.Context, startup bool) (crowdsec.StreamResponse, error) {
